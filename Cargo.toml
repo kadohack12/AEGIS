@@ -21,7 +21,7 @@ aegis-guard = { path = "crates/aegis-guard", version = "0.3.0" }
 aegis-agent = { path = "crates/aegis-agent", version = "0.3.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-sha2 = "0.10"
+sha2 = "0.11"
 serde_yaml_ng = "0.10"
 thiserror = "2.0"
 ipnet = { version = "2.10", features = ["serde"] }
