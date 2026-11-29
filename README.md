@@ -1,4 +1,4 @@
-# AEGIS — Sentinel Audit
+# AEGIS
 
 > Autonomous security auditing, bounded by scope and authorization.
 
