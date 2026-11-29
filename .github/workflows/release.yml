@@ -21,6 +21,10 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
+  # Must list the same targets as the build matrix below. The publish job uses
+  # it to name the archives that did not build instead of silently shipping a
+  # release with fewer platforms than promised.
+  RELEASE_TARGETS: x86_64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin
 
 jobs:
   build:
@@ -89,6 +93,9 @@ jobs:
   publish:
     name: attach to the release
     needs: build
+    # A cancelled leg (no macOS runner left, quota exhausted) must not throw away
+    # the archives that did build. Missing targets are named and warned about.
+    if: always() && needs.build.result != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - name: Download every tarball
@@ -96,6 +103,28 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+          if-no-files-found: warn
+
+      - name: Name the targets that did not build
+        shell: bash
+        run: |
+          set -euo pipefail
+          found=0
+          missing=0
+          for target in ${RELEASE_TARGETS}; do
+            if compgen -G "dist/aegis-${TAG}-${target}.tar.gz" > /dev/null; then
+              echo "built: ${target}"
+              found=$((found + 1))
+            else
+              echo "::warning title=missing target::${target} produced no archive"
+              missing=$((missing + 1))
+            fi
+          done
+          if [ "${found}" -eq 0 ]; then
+            echo "::error title=empty release::no archive was built for ${TAG}"
+            exit 1
+          fi
+          echo "${found} archive(s) built, ${missing} missing"
 
       - name: Build SHA256SUMS
         shell: bash

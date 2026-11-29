@@ -6,6 +6,14 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- The release workflow no longer loses a whole release when one platform leg is
+  cancelled: `attach to the release` runs regardless, warns with the name of each
+  target that produced no archive, and fails only when nothing was built. A
+  cancelled macOS job (exhausted runner quota) used to skip the upload of the
+  Linux archive that had built and passed its smoke test.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added
