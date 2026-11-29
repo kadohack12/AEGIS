@@ -26,6 +26,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   target and attaches the three archives plus a `SHA256SUMS` file to the
   release. Runnable by hand for an existing tag.
 
+### Security
+
+- `ed25519-dalek` 3.0 replaces 2.2, which resolves `curve25519-dalek` 5.1.0 and
+  clears RUSTSEC-2026-0620 (a scalar multiplication bug in the AVX-512 backend).
+  Signatures are byte-for-byte unchanged, and a test pins one vector so a future
+  bump cannot invalidate the audit logs already written.
+- `sha2` 0.11 and `getrandom` 0.3 follow the same bump; `getrandom::getrandom`
+  became `getrandom::fill`.
+
 ### Changed
 
 - The audit trail is now one JSON object per line with `seq`, `prev`, `ts_ms`,
