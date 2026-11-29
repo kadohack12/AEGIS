@@ -1,4 +1,4 @@
-use aegis_core::{Action, ActionKind, Approval, Intensity, RoE, Tier};
+use aegis_core::{Action, ActionKind, Approval, Constraints, Intensity, RoE, Tier};
 
 use crate::scope::{CompiledScope, ScopeError, ScopeVerdict};
 
@@ -91,6 +91,7 @@ pub fn classify(action: &Action) -> Tier {
 pub struct PolicyEngine {
     scope: CompiledScope,
     approvals: [Approval; 4],
+    constraints: Constraints,
     engagement: String,
 }
 
@@ -104,6 +105,7 @@ impl PolicyEngine {
         Ok(Self {
             scope,
             approvals,
+            constraints: roe.constraints.clone(),
             engagement: roe.metadata.engagement.clone(),
         })
     }
@@ -163,6 +165,12 @@ impl PolicyEngine {
         &self.engagement
     }
 
+    /// Operational limits the proxy enforces (rate, budget, private ranges).
+    #[must_use]
+    pub fn constraints(&self) -> &Constraints {
+        &self.constraints
+    }
+
     #[must_use]
     pub fn approval_for(&self, tier: Tier) -> Approval {
         self.approvals[tier.as_u8() as usize]
@@ -194,7 +202,7 @@ scope:
   methods: [GET, HEAD, POST]
 "#,
         )
-        .expect("RoE de test valide")
+        .expect("valid test RoE")
     }
 
     fn engine() -> PolicyEngine {
@@ -202,7 +210,7 @@ scope:
     }
 
     fn action(kind: ActionKind, target: &str) -> Action {
-        Action::new(kind, Target::parse(target).expect("cible de test valide"))
+        Action::new(kind, Target::parse(target).expect("valid test target"))
     }
 
     #[test]

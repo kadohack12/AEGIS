@@ -1,0 +1,101 @@
+# End-to-end harness: proves the worker can only reach the network through
+# aegis-guard. Run with `scripts/e2e-proxy.sh`.
+#
+# Topology matters as much as the code: the worker shares a network with the
+# guard and nothing else, while targets live on a second internal network that
+# only the guard is attached to. A direct connection from the worker therefore
+# has no route at all, not even a refused one.
+
+name: aegis-e2e
+
+services:
+  guard:
+    build:
+      context: .
+      dockerfile: docker/orchestrator.Dockerfile
+    command:
+      - guard
+      - serve
+      - --roe
+      - /etc/aegis/roe.yaml
+      - --listen
+      - 0.0.0.0:8787
+      - --proxy-listen
+      - 0.0.0.0:8888
+      - --socks5-listen
+      - 0.0.0.0:1080
+      - --audit-log
+      - /var/log/aegis/audit.jsonl
+    volumes:
+      - ./tests/fixtures/roe.proxy.yaml:/etc/aegis/roe.yaml:ro
+      - audit:/var/log/aegis
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - sandbox
+      - targets
+    healthcheck:
+      test: ["CMD", "aegis", "roe", "validate", "/etc/aegis/roe.yaml"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # In-scope target: `target.aegis.test` is listed in the fixture RoE.
+  target:
+    image: nginx:alpine
+    networks:
+      targets:
+        aliases:
+          - target.aegis.test
+
+  # Same network, same address space, not in the RoE: the proxy must refuse it.
+  outsider:
+    image: nginx:alpine
+    networks:
+      targets:
+        aliases:
+          - out.aegis.test
+
+  worker:
+    build:
+      context: .
+      dockerfile: docker/worker.Dockerfile
+    environment:
+      HTTP_PROXY: http://guard:8888
+      HTTPS_PROXY: http://guard:8888
+      ALL_PROXY: socks5h://guard:1080
+      http_proxy: http://guard:8888
+      https_proxy: http://guard:8888
+      all_proxy: socks5h://guard:1080
+      NO_PROXY: ""
+      no_proxy: ""
+    networks:
+      - sandbox
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    mem_limit: 512m
+    depends_on:
+      guard:
+        condition: service_healthy
+
+networks:
+  # Worker plane: the worker and the guard, no Internet route.
+  sandbox:
+    internal: true
+  # Target plane: the guard and the engagement targets, never the worker.
+  targets:
+    internal: true
+
+volumes:
+  audit:

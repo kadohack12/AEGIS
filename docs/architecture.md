@@ -106,24 +106,67 @@ so the explanation a user sees is the same object the decision was made from.
 | Malformed JSON | `deny` with `invalid_request` | fail closed |
 | Unknown JSON field | `deny` with `invalid_request` | `deny_unknown_fields` |
 | Circuit breaker open | orchestrator pauses; target is considered unhealthy | protect the target from the tool |
-| Guard unreachable | orchestrator must treat it as `deny` | v0.2 will make this structural |
+| Guard unreachable | the worker has no route at all: nothing leaves | the proxy is the only path, not an optional check |
 
-## v0.2 — from decision service to mandatory hop
+## The egress proxy (v0.2)
 
-In v0.1 the guard answers a question; a compromised orchestrator could ignore
-the answer. v0.2 closes that gap:
+In v0.1 the guard answered a question; a compromised orchestrator could ignore
+the answer. Since v0.2 the answer is the only way out.
 
-1. the worker joins an `internal` Docker network with no default route;
-2. the only reachable address is the guard's proxy listener;
-3. the proxy terminates `CONNECT` and plain HTTP, resolves the name **once**,
-   pins the address, checks it with `CompiledScope::check_ip`, then opens the
-   connection itself;
-4. the resolved address is what gets checked, which defeats DNS rebinding;
-5. every proxied request is appended to the `actions` table before the response
-   is returned, so an action cannot be executed without a record.
+```text
+ worker (internal network, no route)
+      │  HTTP_PROXY / ALL_PROXY from the image
+      ▼
+ aegis-guard :8888 (HTTP + CONNECT)  :1080 (SOCKS5)
+      │
+      ├─ 1. Action { kind, target }  →  PolicyEngine::assess
+      │      scope → tier → approval, first refusal wins
+      ├─ 2. circuit breaker (per target health)
+      ├─ 3. token bucket (max_rps, max_requests, shared by every connection)
+      ├─ 4. resolve once → validate *every* address → connect to a validated one
+      ├─ 5. relay bytes, count them
+      └─ 6. append one JSONL line, allow or deny, before the client sees it
+```
 
-Until then, treat the guard as an advisory component and keep it inside the
-control plane.
+Three properties carry the security argument:
+
+**DNS pinning.** `resolve()` returns a `Vec<SocketAddr>`; each address is checked
+with `CompiledScope::check_resolved_ip`; `connect_pinned()` opens the TCP
+connection to one of those addresses. The name is never looked up again, so a
+resolver that answers differently the second time — the whole rebinding
+technique — changes nothing. One bad address in the answer refuses the name.
+
+**One budget.** The rate limiter lives in the `Proxy`, not in a connection, so
+the `max_rps` ceiling is a ceiling for the engagement. Opening ten parallel
+tunnels does not multiply it.
+
+**The topology is the boundary.** The worker shares a network with the guard and
+nothing else; targets live on a second internal network only the guard is
+attached to. `scripts/e2e-proxy.sh` asserts that `curl --noproxy '*'` from the
+worker reaches nothing at all, not even a refused connection, while the same
+request through the proxy is answered.
+
+### What the proxy does not do
+
+- It does not inspect TLS: `CONNECT` is tunnelled after the destination is
+  approved. The decision is *where*, not *what*.
+- It does not cache, retry or follow redirects. A redirect is a new request and
+  is assessed as such.
+- It does not persist to Postgres yet: the audit trail is JSONL on stdout or in
+  a file. The `actions` table schema is ready, the writer is v0.3.
+
+## Failure modes of the proxy
+
+| Failure | Behaviour |
+| --- | --- |
+| Host not resolvable | `deny`, `resolution_failed`, 403 |
+| Any resolved address out of scope | `deny` with that address' reason, 403 — the whole name is refused |
+| Budget exhausted | `deny`, `budget_exhausted`, 403 |
+| Bucket empty | `deny`, `rate_limited`, 429 |
+| Circuit breaker open | `deny`, `circuit_open`, 503 |
+| Upstream unreachable | `deny`, `connect_failed`, 502 |
+| Client sends a chunked request body | not forwarded (unsupported transfer encoding) |
+| More than 256 concurrent connections | `deny`, `too_many_connections`, 503 |
 
 ## Extending
 

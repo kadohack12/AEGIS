@@ -28,21 +28,21 @@ protected *from* its own agent.
 
 | # | Threat | Mitigation | Residual risk |
 | --- | --- | --- | --- |
-| T1 | Agent sends traffic outside the scope | `CompiledScope::check` on host, port, method; exclusions first; deny by default | v0.1 guard is advisory — a modified orchestrator could bypass it (fixed structurally in v0.2) |
+| T1 | Agent sends traffic outside the scope | `CompiledScope::check` on host, port, method; exclusions first; deny by default; since v0.2 the check runs inside the egress proxy, which is the worker's only route | a raw TCP client gets no audit line — the topology stops it, the policy engine does not see it |
 | T2 | Prompt injection widens the scope | the scope is never read from the prompt; only from the RoE file | the agent can still *attempt*; the attempt is denied and logged |
-| T3 | SSRF to cloud metadata (`169.254.169.254`) | private/reserved ranges refused unless explicitly enabled | `allow_private_ranges: true` disables this globally |
-| T4 | DNS rebinding (`in-scope.example` → `127.0.0.1`) | v0.2 proxy resolves once, pins the address, checks the **resolved IP** | not enforced in v0.1 (decision service) |
+| T3 | SSRF to cloud metadata (`169.254.169.254`) | link-local, metadata, unspecified and multicast are refused *always*; RFC 1918 and loopback need `allow_private_ranges: true` | a resolver answer is only as good as the RoE: declaring the metadata range in `scope.cidrs` still does not open it |
+| T4 | DNS rebinding (`in-scope.example` → `127.0.0.1`) | the proxy resolves **once**, validates every returned address, then connects to the validated `SocketAddr` — a second lookup never happens | a resolver that returns both a good and a bad address is refused entirely, which can deny a legitimate dual-stack name |
 | T5 | Scope confusion via alternate IP notations (`0x7f.1`, `2130706433`, `127.1`) | the matcher works on parsed `IpAddr` values, never on strings | none for parsed literals; the parser rejects non-ASCII and userinfo |
 | T6 | IDN homograph (`аcme.example` with a Cyrillic `а`) | non-ASCII rejected; punycode only | a punycoded homograph still needs to be in the RoE |
 | T7 | Wildcard over-reach (`*.example.com` matching `evil-example.com`) | label-boundary comparison, apex excluded | none |
 | T8 | Widening the scope by typo (`allow_all: true`) | `deny_unknown_fields` everywhere; `/0` rejected; empty lists rejected | none |
-| T9 | Target degradation by volume | `max_rps`, `max_requests`, circuit breaker on 5xx rate and p95 latency | rate limiting is enforced by the orchestrator, not yet by the proxy |
-| T10 | Credential leakage in logs | guard logs decisions, not payloads; no request bodies are persisted | worker command lines may contain secrets (v0.2 redaction) |
+| T9 | Target degradation by volume | `max_rps` and `max_requests` enforced by a shared token bucket in the proxy; circuit breaker on 5xx rate and p95 latency | a tool that opens many tunnels consumes the same budget, so a noisy tool can starve the others |
+| T10 | Credential leakage in logs | the audit trail records host, port, method, sizes and verdicts — never headers, bodies or credentials; `Proxy-Authorization` is stripped before forwarding | worker command lines may still contain secrets (redaction is not implemented) |
 | T11 | Container escape from the worker | non-root, `cap_drop: ALL`, `no-new-privileges`, read-only rootfs, `pids_limit`, `mem_limit`, no Docker socket | kernel-level escapes remain possible; keep the host patched |
-| T12 | Exfiltration of collected data | worker has no Internet route; guard is the only peer | the guard currently forwards nothing; v0.2 proxy must keep the restriction |
+| T12 | Exfiltration of collected data | worker has no Internet route and cannot resolve external names; the proxy forwards only to in-scope destinations; targets live on a network the worker is not attached to | data can still be exfiltrated *into* an in-scope target (that is what a legitimate audit does) |
 | T13 | Stale authorisation | `valid_from`/`valid_until` checked at start-up; `guard serve` refuses outside the window | a long-running process keeps its in-memory scope — restart on RoE change |
 | T14 | Malformed input becomes permission | every error path returns `deny`; tests assert it | none |
-| T15 | Supply-chain compromise | `--locked` builds, minimal dependency set, `cargo-deny` planned | no SBOM/signing yet |
+| T15 | Supply-chain compromise | `--locked` builds, minimal dependency set, `cargo deny check` in CI (advisories, licences, bans, sources) | no SBOM or artifact signing yet |
 
 ## Invariants to preserve when contributing
 

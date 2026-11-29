@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aegis-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aegis-core",
  "aegis-guard",
@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "ipnet",
  "serde",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "aegis-guard"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aegis-core",
  "ipnet",

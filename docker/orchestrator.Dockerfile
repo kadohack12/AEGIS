@@ -18,7 +18,8 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
  && groupadd --gid 10001 aegis \
- && useradd --uid 10001 --gid aegis --no-create-home --shell /usr/sbin/nologin aegis
+ && useradd --uid 10001 --gid aegis --no-create-home --shell /usr/sbin/nologin aegis \
+ && install -d -o 10001 -g aegis -m 0750 /var/log/aegis
 
 COPY --from=builder /src/target/release/aegis /usr/local/bin/aegis
 

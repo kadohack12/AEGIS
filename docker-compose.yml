@@ -20,9 +20,17 @@ services:
       - /etc/aegis/roe.yaml
       - --listen
       - 0.0.0.0:8787
+      - --proxy-listen
+      - 0.0.0.0:8888
+      - --socks5-listen
+      - 0.0.0.0:1080
+      - --audit-log
+      - /var/log/aegis/audit.jsonl
     volumes:
       # Read-only mount: the guard never writes to its engagement file.
       - ./examples/roe.example.yaml:/etc/aegis/roe.yaml:ro
+      # Append-only JSONL trail of every proxied request, allowed or blocked.
+      - audit:/var/log/aegis
     ports:
       - "127.0.0.1:8787:8787"
     read_only: true
@@ -46,7 +54,17 @@ services:
     build:
       context: .
       dockerfile: docker/worker.Dockerfile
-    # No ports, no volumes, no capabilities. The only reachable peer is `guard`.
+    # No ports, no volumes, no capabilities. The only reachable peer is `guard`,
+    # and every HTTP(S) client in the image is pointed at the proxy.
+    environment:
+      HTTP_PROXY: http://guard:8888
+      HTTPS_PROXY: http://guard:8888
+      ALL_PROXY: socks5h://guard:1080
+      http_proxy: http://guard:8888
+      https_proxy: http://guard:8888
+      all_proxy: socks5h://guard:1080
+      NO_PROXY: ""
+      no_proxy: ""
     networks:
       - sandbox
     read_only: true
@@ -93,3 +111,4 @@ networks:
 
 volumes:
   pgdata:
+  audit:

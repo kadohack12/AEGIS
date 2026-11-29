@@ -65,13 +65,15 @@ Validation rules:
 | --- | --- | --- | --- |
 | `max_rps` | int | `5` | requests per second per host; `0` is rejected |
 | `max_requests` | int | unset | hard budget for the engagement |
-| `allow_private_ranges` | bool | `false` | permits RFC 1918, loopback, link-local, CGNAT, reserved |
+| `allow_private_ranges` | bool | `false` | permits RFC 1918, loopback and CGNAT. Link-local, metadata, unspecified and multicast stay refused |
 | `follow_redirects` | bool | `false` | off by default: a redirect is a scope change |
 | `max_redirects` | int | `0` | only meaningful with `follow_redirects` |
 | `max_runtime_minutes` | int | unset | wall-clock budget |
 
-`allow_private_ranges: true` is a lab switch. It disables the SSRF backstop for
-the whole engagement; use it only on an isolated network.
+`allow_private_ranges: true` is a lab switch. It opens RFC 1918, loopback and
+CGNAT for the whole engagement; use it only on an isolated network. It does
+**not** open `169.254.0.0/16`, `fe80::/10` or `::` — a resolver answer in those
+ranges is always refused with `reserved_address`.
 
 ## authorization
 
@@ -155,5 +157,10 @@ Response:
 ```
 
 `scope` values: `in_scope`, `empty_scope`, `not_in_scope`, `excluded`,
-`private_address`, `port_not_allowed`, `method_not_allowed`, and on errors
-`invalid_request`, `invalid_target`, `not_found`, `method_not_allowed`.
+`private_address`, `reserved_address`, `port_not_allowed`, `method_not_allowed`,
+and on errors `invalid_request`, `invalid_target`, `not_found`,
+`method_not_allowed`.
+
+The egress proxy reuses the same codes in its HTTP body and in the JSONL audit
+trail, plus four transport-specific ones: `rate_limited`, `budget_exhausted`,
+`circuit_open` and `resolution_failed`.

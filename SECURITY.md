@@ -4,15 +4,16 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` | yes |
-| `< 0.1` | no |
+| `0.2.x` | yes |
+| `< 0.2` | no |
 
 ## Reporting a vulnerability
 
 Report privately, never in a public issue:
 
-- **Email**: `tresorsorkad@gmail.com` with `[AEGIS SECURITY]` in the subject.
-- **GitHub**: use *Security → Report a vulnerability* (private advisory).
+- **GitHub**: use *Security → Report a vulnerability* (private advisory). This is
+  the preferred channel: it keeps the report, the discussion and the fix private
+  until an advisory is published.
 
 Please include the affected version or commit, the exact command or HTTP request
 that triggers the issue, and what you expected the guard to decide.

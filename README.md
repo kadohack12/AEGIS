@@ -7,7 +7,7 @@
 [![CI](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml/badge.svg)](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.84%2B-orange.svg)](rust-toolchain.toml)
-[![Status](https://img.shields.io/badge/status-v0.1%20guardrails-yellow.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/status-v0.2%20egress%20proxy-yellow.svg)](#roadmap)
 
 [Why](#why-aegis) · [Security model](#the-security-model) · [Architecture](#architecture) · [Quickstart](#quickstart) · [RoE format](#the-rules-of-engagement) · [Roadmap](#roadmap)
 
@@ -123,11 +123,13 @@ flowchart TB
     GUARD -.->|"Tier 2/3"| CLI
 ```
 
-Today (v0.1) the guard is a **decision service**: the orchestrator asks
-`POST /v1/evaluate` and only dispatches on `allow`. From v0.2 the worker loses
-its default route and the guard becomes a transparent proxy with DNS pinning, so
-the worker *cannot* skip the check. The diagram shows the target state; the
-dashed edge is the part still being built. See
+Since v0.2 the guard is also the worker's **only network path**. The worker sits
+on an `internal` network with no default route and no way to resolve external
+names; every HTTP, HTTPS and SOCKS5 client in the worker image is pointed at the
+guard's proxy listener. The proxy resolves a name once, validates *every*
+returned address against the scope, then connects to the validated address
+itself — which is what makes DNS rebinding useless. The orchestrator still uses
+`POST /v1/evaluate`, but it is no longer the only check. See
 [docs/architecture.md](docs/architecture.md).
 
 ### Crates
@@ -135,7 +137,7 @@ dashed edge is the part still being built. See
 | Crate | Responsibility |
 | --- | --- |
 | `aegis-core` | RoE model and validation, action vocabulary, strict target parser, loop detector. No I/O beyond reading the RoE file. |
-| `aegis-guard` | Compiled scope, tier policy, circuit breaker, HTTP evaluation service. This is the security boundary. |
+| `aegis-guard` | Compiled scope, tier policy, circuit breaker, HTTP evaluation service, egress proxy (HTTP/CONNECT/SOCKS5) with DNS pinning, JSONL audit trail. This is the security boundary. |
 | `aegis-cli` | `aegis` binary: CLI, TUI dashboard, guard service entrypoint. |
 
 ## Quickstart
@@ -160,10 +162,15 @@ cargo build --release
   --roe examples/roe.example.yaml \
   --kind http-request --target https://evil.test/ --json
 
-# 4. Run the guard as a local service
+# 4. Run the guard as a local service (evaluation API + egress proxy)
 ./target/release/aegis guard serve --roe examples/roe.example.yaml
 
-# 5. Interactive dashboard (Human-in-the-Loop for Tier 2/3)
+# 5. Send traffic through the proxy: only what the RoE allows gets out
+curl -x http://127.0.0.1:8888 http://acme.example/            # allowed
+curl -x http://127.0.0.1:8888 http://169.254.169.254/         # 403 reserved_address
+curl -x socks5h://127.0.0.1:1080 https://acme.example/        # SOCKS5, same policy
+
+# 6. Interactive dashboard (Human-in-the-Loop for Tier 2/3)
 ./target/release/aegis tui --roe examples/roe.example.yaml
 ```
 
@@ -198,8 +205,12 @@ curl -s -X POST http://127.0.0.1:8787/v1/evaluate \
 What the compose file guarantees by default:
 
 - every published port is bound to `127.0.0.1`, never `0.0.0.0`;
-- the worker sits on an `internal` network with **no Internet route**, and the
-  guard is its only reachable peer;
+- the worker sits on an `internal` network with **no Internet route** and cannot
+  resolve external names, so the guard proxy is its only way out;
+- engagement targets live on a second internal network that the worker is not
+  attached to: there is no route, not even a refused one;
+- the guard appends every proxied request to `audit.jsonl` (volume `audit`),
+  allowed or blocked, before the client sees the answer;
 - `read_only` root filesystems, `cap_drop: ALL`, `no-new-privileges`, non-root
   UIDs (10001/10002), PID and memory limits;
 - the RoE is mounted read-only — the guard never writes to its own mandate.
@@ -207,11 +218,15 @@ What the compose file guarantees by default:
 Reproduce the isolation yourself:
 
 ```console
-$ docker compose exec -T worker curl -s -m 5 https://example.com
+$ docker compose exec -T worker curl -s -m 5 --noproxy '*' https://example.com
 curl: (6) Could not resolve host: example.com
 
-$ docker compose exec -T worker curl -s -m 5 http://1.1.1.1
+$ docker compose exec -T worker curl -s -m 5 --noproxy '*' http://1.1.1.1
 curl: (7) Failed to connect to 1.1.1.1 port 80
+
+# The same request through the guard is answered, and refused when out of scope
+$ docker compose exec -T worker curl -s -x http://guard:8888 https://example.com
+{"verdict":"deny","code":"not_in_scope","status":403}
 
 $ docker compose exec -T worker grep CapEff /proc/self/status
 CapEff: 0000000000000000
@@ -225,8 +240,43 @@ CapEff: 0000000000000000
 | `GET` | `/v1/scope` | compiled perimeter (domains, CIDRs, ports, methods, exclusions) |
 | `POST` | `/v1/evaluate` | `{kind, target, method?, intensity?, destructive?}` → `{verdict, tier, scope, approval, reasons}` |
 
-There is no authentication on this API in v0.1, which is why it binds to
-loopback. Do not expose it.
+There is no authentication on this API, which is why it binds to loopback. Do
+not expose it.
+
+### Egress proxy
+
+`aegis guard serve` also starts two listeners:
+
+| Listener | Flag | Default | Protocols |
+| --- | --- | --- | --- |
+| proxy | `--proxy-listen` | `127.0.0.1:8888` | HTTP forward proxy, `CONNECT` tunnels |
+| socks5 | `--socks5-listen` | `127.0.0.1:1080` | SOCKS5 `CONNECT` (no auth, no UDP) |
+
+Pass `none` to disable one. `--audit-log` accepts a path, `stderr` or `none`.
+
+Every request, whatever the protocol, goes through the same pipeline:
+
+1. the request becomes an `Action` and is assessed by the policy engine (scope,
+   tier, approval);
+2. the global circuit breaker and the shared rate limiter are consulted — the
+   `max_rps` ceiling is enforced per proxy, not per client, so one agent cannot
+   multiply its budget by opening more connections;
+3. the hostname is resolved **once**, every returned address is checked against
+   the scope, and the TCP connection is opened to one of those addresses. A
+   second lookup never happens, so a rebinding resolver cannot swap the address
+   between the check and the connection;
+4. the outcome is appended to the audit trail before the client sees it.
+
+```json
+{"ts_ms":1795947395695,"engagement":"LOCAL-PROXY","protocol":"http","method":"GET",
+ "host":"localhost","port":9000,"resolved":["127.0.0.1:9000"],"tier":1,
+ "verdict":"allow","code":"in_scope","status":200,"bytes_up":97,"bytes_down":198,
+ "duration_ms":1}
+```
+
+`scripts/e2e-proxy.sh` proves all of this inside Docker: allowed traffic on the
+three protocols, refused metadata endpoint, refused out-of-scope name, refused
+Tier 2 method, no route without the proxy, and the matching audit lines.
 
 ## The Rules of Engagement
 
@@ -240,7 +290,7 @@ kind: RulesOfEngagement
 metadata:
   engagement: ACME-EXTERNAL-Q4
   client: ACME Corp
-  operator: kadohack12
+  operator: secops
   authorized_by: "CISO ACME <ciso@acme.example>"
   authorization_ref: PO-2026-0421
   valid_from: 2026-11-01T00:00:00Z
@@ -262,7 +312,7 @@ constraints:
 
 authorization:
   tiers: {0: auto, 1: auto, 2: human, 3: forbidden}
-  approvers: [kadohack12]
+  approvers: [secops]
   hitl: tui
 ```
 
@@ -289,17 +339,22 @@ Full field reference: [docs/roe-reference.md](docs/roe-reference.md).
 ├── docker/                # orchestrator + worker images, Postgres/pgvector schema
 ├── examples/              # roe.example.yaml, roe.lab.yaml
 ├── docs/                  # architecture, threat model, RoE reference
+├── tests/fixtures/        # RoE used by the Docker e2e harness
+├── scripts/e2e-proxy.sh   # end-to-end proof of the egress proxy
+├── deny.toml              # cargo-deny policy (advisories, licences, sources)
 ├── docker-compose.yml
-└── .github/workflows/     # fmt - clippy - test - docker build
+├── docker-compose.e2e.yml
+└── .github/workflows/     # fmt - clippy - test - deny - e2e - docker build
 ```
 
 ## Roadmap
 
 | Version | Theme | Content |
 | --- | --- | --- |
-| **v0.1** | Guardrails & CLI | RoE parser + validator, deterministic scope matcher, tier policy, circuit breaker, evaluation service, TUI, CI. **← you are here** |
-| **v0.2** | Docker workers & memory | Transparent guard proxy with DNS pinning, worker dispatch over a job queue, pgvector findings, evidence capture, signed audit log |
-| **v0.3** | Multi-agent handoffs | Agent registry, handoff protocol, loop/regression detection wired to the orchestrator, evidence-only reporting (no claim without an artefact) |
+| **v0.1** | Guardrails & CLI | RoE parser + validator, deterministic scope matcher, tier policy, circuit breaker, evaluation service, TUI, CI. |
+| **v0.2** | Egress proxy | HTTP/CONNECT/SOCKS5 proxy with DNS pinning and per-address validation, global rate limiter, JSONL audit trail, Docker e2e proof, `cargo deny` in CI. **← you are here** |
+| **v0.3** | Dispatch & memory | Worker dispatch over a job queue, pgvector findings, evidence capture, signed audit log |
+| **v0.4** | Multi-agent handoffs | Agent registry, handoff protocol, loop/regression detection wired to the orchestrator, evidence-only reporting (no claim without an artefact) |
 
 Non-goals, stated up front: AEGIS will not ship exploit payloads, will not run
 outside a declared window, and will not produce a finding without evidence.
@@ -308,11 +363,15 @@ outside a declared window, and will not produce a finding without evidence.
 
 Being explicit is cheaper than being wrong:
 
-- no LLM client yet — v0.1 ships the guard and the contract, not the agent;
-- the guard is consulted, not yet a mandatory network hop (v0.2);
+- no LLM client yet — the repository ships the guard and the contract, not the
+  agent;
+- the proxy enforces the scope for anything that speaks HTTP or SOCKS5; a raw
+  TCP client written by an agent is stopped by the network topology (no route),
+  not by the policy engine, so it gets no audit line;
+- TLS traffic is tunnelled, not inspected: the proxy decides *where* a connection
+  goes, not what it contains;
 - no persistence wiring (the schema exists, the writers do not);
-- no authentication on the guard API (loopback only);
-- code comments are in French; user-facing strings and docs are in English.
+- no authentication on the guard API (loopback only).
 
 ## Contributing
 
@@ -324,6 +383,8 @@ report: see [SECURITY.md](SECURITY.md).
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo deny check          # advisories, licences, banned crates, sources
+bash scripts/e2e-proxy.sh # needs Docker; ~3 minutes
 ```
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.

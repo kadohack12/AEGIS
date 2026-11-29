@@ -23,7 +23,7 @@ fn main() -> ExitCode {
     match outcome {
         Ok(code) => code,
         Err(error) => {
-            eprintln!("erreur : {error:#}");
+            eprintln!("error: {error:#}");
             ExitCode::FAILURE
         }
     }

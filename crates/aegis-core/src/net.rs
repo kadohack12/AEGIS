@@ -1,5 +1,42 @@
 use std::net::{IpAddr, Ipv4Addr};
 
+/// How dangerous an address is to contact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressClass {
+    /// Globally routable.
+    Public,
+    /// RFC 1918, loopback, CGNAT or IPv6 unique-local. Allowed only when the
+    /// engagement opts into lab mode with `allow_private_ranges`.
+    Private,
+    /// Link-local, metadata, unspecified, broadcast, multicast or benchmarking.
+    /// Never allowed, whatever the RoE says.
+    Reserved,
+}
+
+/// Classifies an address for the SSRF backstop.
+///
+/// The split matters: `allow_private_ranges` is a lab switch for RFC 1918 and
+/// loopback, but it must never unlock the cloud metadata endpoint
+/// (`169.254.169.254`), multicast or the unspecified address.
+#[must_use]
+pub fn classify_address(ip: IpAddr) -> AddressClass {
+    match ip {
+        IpAddr::V4(v4) => classify_v4(v4),
+        IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return classify_v4(mapped);
+            }
+            if v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local() {
+                AddressClass::Reserved
+            } else if v6.is_loopback() || v6.is_unique_local() {
+                AddressClass::Private
+            } else {
+                AddressClass::Public
+            }
+        }
+    }
+}
+
 /// Returns `true` when an address must never be contacted by an agent unless
 /// the engagement explicitly allows private ranges.
 ///
@@ -8,33 +45,36 @@ use std::net::{IpAddr, Ipv4Addr};
 /// normalises them before the guard sees them.
 #[must_use]
 pub fn is_private_or_reserved(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => is_private_v4(v4),
-        IpAddr::V6(v6) => {
-            if let Some(mapped) = v6.to_ipv4_mapped() {
-                return is_private_v4(mapped);
-            }
-            v6.is_loopback()
-                || v6.is_unspecified()
-                || v6.is_unique_local()
-                || v6.is_unicast_link_local()
-                || v6.is_multicast()
-        }
-    }
+    classify_address(ip) != AddressClass::Public
 }
 
-fn is_private_v4(v4: Ipv4Addr) -> bool {
+/// Returns `true` when an address is forbidden even in lab mode.
+///
+/// `allow_private_ranges` exists for isolated labs; it must not become a way to
+/// reach the metadata service.
+#[must_use]
+pub fn is_always_blocked(ip: IpAddr) -> bool {
+    classify_address(ip) == AddressClass::Reserved
+}
+
+fn classify_v4(v4: Ipv4Addr) -> AddressClass {
     let [a, b, c, _] = v4.octets();
-    v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
+    if v4.is_link_local()
         || v4.is_unspecified()
         || v4.is_broadcast()
         || v4.is_multicast()
-        || (a == 100 && (64..=127).contains(&b)) // 100.64.0.0/10 (CGNAT)
         || (a == 192 && b == 0 && c == 0) // 192.0.0.0/24 (IETF protocol assignments)
         || (a == 198 && (b == 18 || b == 19)) // 198.18.0.0/15 (benchmarking)
-        || a >= 240 // 240.0.0.0/4 (reserved)
+        || a >= 240
+    // 240.0.0.0/4 (reserved)
+    {
+        return AddressClass::Reserved;
+    }
+    if v4.is_private() || v4.is_loopback() || (a == 100 && (64..=127).contains(&b)) {
+        // RFC 1918, 127.0.0.0/8, 100.64.0.0/10 (CGNAT)
+        return AddressClass::Private;
+    }
+    AddressClass::Public
 }
 
 /// Normalises and validates a DNS name.
@@ -126,7 +166,7 @@ mod tests {
     use super::*;
 
     fn ip(s: &str) -> IpAddr {
-        s.parse().expect("adresse de test valide")
+        s.parse().expect("valid test address")
     }
 
     #[test]
@@ -146,6 +186,49 @@ mod tests {
         ] {
             assert!(is_private_or_reserved(ip(candidate)), "{candidate}");
         }
+    }
+
+    #[test]
+    fn reserved_addresses_are_never_lab_allowed() {
+        for candidate in [
+            "169.254.169.254",
+            "169.254.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "198.18.0.1",
+            "240.0.0.1",
+        ] {
+            assert!(is_always_blocked(ip(candidate)), "{candidate}");
+            assert_eq!(classify_address(ip(candidate)), AddressClass::Reserved);
+        }
+        for candidate in ["::", "ff02::1", "fe80::1"] {
+            assert!(is_always_blocked(ip(candidate)), "{candidate}");
+        }
+    }
+
+    #[test]
+    fn private_addresses_are_lab_allowed_but_not_reserved() {
+        for candidate in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.64.0.1",
+        ] {
+            assert_eq!(classify_address(ip(candidate)), AddressClass::Private);
+            assert!(!is_always_blocked(ip(candidate)), "{candidate}");
+        }
+        for candidate in ["::1", "fc00::1", "fd12:3456::1"] {
+            assert_eq!(classify_address(ip(candidate)), AddressClass::Private);
+        }
+    }
+
+    #[test]
+    fn documentation_ranges_are_public_on_purpose() {
+        // The examples use 203.0.113.0/24 as a scope; it must stay usable.
+        assert_eq!(classify_address(ip("203.0.113.10")), AddressClass::Public);
+        assert_eq!(classify_address(ip("198.51.100.7")), AddressClass::Public);
     }
 
     #[test]

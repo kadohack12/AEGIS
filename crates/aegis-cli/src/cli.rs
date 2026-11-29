@@ -110,13 +110,25 @@ pub struct PolicyCheckArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum GuardCommand {
-    /// Serve the evaluation API (POST /v1/evaluate) on a local address.
+    /// Serve the evaluation API and the egress proxy.
     Serve {
         #[arg(long, value_name = "ROE")]
         roe: PathBuf,
 
-        /// Listen address. Loopback by default.
+        /// Listen address of the evaluation API. Loopback by default.
         #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8787")]
         listen: String,
+
+        /// Listen address of the HTTP/CONNECT egress proxy, or `none`.
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8888")]
+        proxy_listen: String,
+
+        /// Listen address of the SOCKS5 egress proxy, or `none`.
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:1080")]
+        socks5_listen: String,
+
+        /// JSONL audit trail: a path, `stderr` or `none`.
+        #[arg(long, value_name = "PATH", default_value = "stderr")]
+        audit_log: String,
     },
 }

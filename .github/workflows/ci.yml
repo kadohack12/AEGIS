@@ -67,6 +67,39 @@ jobs:
             exit 1
           fi
 
+  supply-chain:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      # Caches ~/.cargo/bin as well, so cargo-deny is only compiled once.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: deny
+
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --locked
+
+      - name: Advisories, licences, bans, sources
+        run: cargo deny check
+
+  egress:
+    name: egress proxy e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: docker/setup-buildx-action@v4
+
+      # Builds the guard and worker images, then proves from inside the worker
+      # that only the proxy can reach the network.
+      - name: Run the Docker e2e harness
+        run: bash scripts/e2e-proxy.sh
+
   docker:
     name: docker build
     runs-on: ubuntu-latest

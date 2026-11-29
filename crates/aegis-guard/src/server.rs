@@ -252,7 +252,7 @@ fn content_length_of(head: &[u8]) -> Result<usize, String> {
                 return value
                     .trim()
                     .parse()
-                    .map_err(|_| "Content-Length invalide".to_owned());
+                    .map_err(|_| "invalid Content-Length".to_owned());
             }
         }
     }
@@ -326,7 +326,7 @@ scope:
   methods: [GET, HEAD, POST]
 "#,
         )
-        .expect("RoE de test valide");
+        .expect("valid test RoE");
         PolicyEngine::from_roe(&roe).expect("politique compilable")
     }
 

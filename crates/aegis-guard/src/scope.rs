@@ -2,7 +2,7 @@ use std::fmt;
 use std::net::IpAddr;
 
 use aegis_core::{
-    is_private_or_reserved, validate_scope_pattern, Action, ActionKind, Host, HttpMethod,
+    classify_address, validate_scope_pattern, Action, ActionKind, AddressClass, Host, HttpMethod,
     PortRange, RoE,
 };
 use ipnet::IpNet;
@@ -17,7 +17,10 @@ pub enum DenyReason {
     NotInScope,
     /// The asset matches an explicit exclusion, which always wins.
     Excluded,
-    /// RFC 1918, loopback, link-local, CGNAT or reserved address.
+    /// Link-local, metadata, multicast or unspecified address. Never allowed,
+    /// even in lab mode.
+    ReservedAddress,
+    /// RFC 1918, loopback or CGNAT address outside lab mode.
     PrivateOrReservedAddress,
     /// The port is not in `scope.ports`.
     PortNotAllowed,
@@ -33,6 +36,7 @@ impl DenyReason {
             Self::EmptyScope => "empty_scope",
             Self::NotInScope => "not_in_scope",
             Self::Excluded => "excluded",
+            Self::ReservedAddress => "reserved_address",
             Self::PrivateOrReservedAddress => "private_address",
             Self::PortNotAllowed => "port_not_allowed",
             Self::MethodNotAllowed => "method_not_allowed",
@@ -46,9 +50,8 @@ impl fmt::Display for DenyReason {
             Self::EmptyScope => "the RoE declares no asset",
             Self::NotInScope => "asset outside the authorised scope",
             Self::Excluded => "asset explicitly excluded from the scope",
-            Self::PrivateOrReservedAddress => {
-                "private, reserved or loopback address (SSRF) not authorised"
-            }
+            Self::ReservedAddress => "reserved, link-local or metadata address (SSRF) forbidden",
+            Self::PrivateOrReservedAddress => "private or loopback address (SSRF) not authorised",
             Self::PortNotAllowed => "port not authorised by the scope",
             Self::MethodNotAllowed => "HTTP method not authorised by the scope",
         };
@@ -98,7 +101,7 @@ impl DomainRule {
         let normalised =
             validate_scope_pattern(pattern).map_err(|message| ScopeError::InvalidEntry {
                 field: "scope.domains".to_owned(),
-                message: format!("« {pattern} » : {message}"),
+                message: format!("{pattern:?}: {message}"),
             })?;
 
         Ok(match normalised.strip_prefix("*.") {
@@ -262,15 +265,8 @@ impl CompiledScope {
     /// SSRF-through-resolution.
     #[must_use]
     pub fn check_ip(&self, ip: IpAddr) -> ScopeVerdict {
-        if self
-            .excluded_cidrs
-            .iter()
-            .any(|network| network.contains(&ip))
-        {
-            return ScopeVerdict::OutOfScope(DenyReason::Excluded);
-        }
-        if is_private_or_reserved(ip) && !self.allow_private_ranges {
-            return ScopeVerdict::OutOfScope(DenyReason::PrivateOrReservedAddress);
+        if let Some(verdict) = self.check_address_class(ip) {
+            return verdict;
         }
         if self.cidrs.is_empty() {
             return ScopeVerdict::OutOfScope(DenyReason::EmptyScope);
@@ -279,6 +275,42 @@ impl CompiledScope {
             ScopeVerdict::InScope
         } else {
             ScopeVerdict::OutOfScope(DenyReason::NotInScope)
+        }
+    }
+
+    /// Check an address the guard is about to open a connection to.
+    ///
+    /// Unlike [`Self::check_ip`], a missing CIDR list is not an error: the
+    /// hostname was already matched against `scope.domains`, and this call only
+    /// adds the SSRF backstop plus the CIDR constraint when one is declared.
+    /// Run it on every address returned by the resolver, then connect to one of
+    /// them: that is what makes DNS pinning effective.
+    #[must_use]
+    pub fn check_resolved_ip(&self, ip: IpAddr) -> ScopeVerdict {
+        if let Some(verdict) = self.check_address_class(ip) {
+            return verdict;
+        }
+        if self.cidrs.is_empty() || self.cidrs.iter().any(|network| network.contains(&ip)) {
+            ScopeVerdict::InScope
+        } else {
+            ScopeVerdict::OutOfScope(DenyReason::NotInScope)
+        }
+    }
+
+    fn check_address_class(&self, ip: IpAddr) -> Option<ScopeVerdict> {
+        if self
+            .excluded_cidrs
+            .iter()
+            .any(|network| network.contains(&ip))
+        {
+            return Some(ScopeVerdict::OutOfScope(DenyReason::Excluded));
+        }
+        match classify_address(ip) {
+            AddressClass::Reserved => Some(ScopeVerdict::OutOfScope(DenyReason::ReservedAddress)),
+            AddressClass::Private if !self.allow_private_ranges => Some(ScopeVerdict::OutOfScope(
+                DenyReason::PrivateOrReservedAddress,
+            )),
+            _ => None,
         }
     }
 
@@ -332,7 +364,7 @@ fn parse_cidrs(entries: &[String], field: &str) -> Result<Vec<IpNet>, ScopeError
                 .parse::<IpNet>()
                 .map_err(|error| ScopeError::InvalidEntry {
                     field: field.to_owned(),
-                    message: format!("« {entry} » : {error}"),
+                    message: format!("{entry:?}: {error}"),
                 })
         })
         .collect()
@@ -384,11 +416,11 @@ scope:
     cidrs: [203.0.113.128/25]
 "#,
         )
-        .expect("RoE de test valide")
+        .expect("valid test RoE")
     }
 
     fn action(kind: ActionKind, target: &str) -> Action {
-        Action::new(kind, Target::parse(target).expect("cible de test valide"))
+        Action::new(kind, Target::parse(target).expect("valid test target"))
     }
 
     #[test]
@@ -459,13 +491,68 @@ scope:
     #[test]
     fn private_addresses_are_blocked_by_default() {
         let scope = CompiledScope::from_roe(&roe()).unwrap();
-        for candidate in ["127.0.0.1", "10.0.0.5", "192.168.0.10", "169.254.169.254"] {
+        for candidate in ["127.0.0.1", "10.0.0.5", "192.168.0.10", "100.64.0.1"] {
             assert_eq!(
                 scope.check_ip(candidate.parse().unwrap()),
                 ScopeVerdict::OutOfScope(DenyReason::PrivateOrReservedAddress),
                 "{candidate}"
             );
         }
+    }
+
+    #[test]
+    fn reserved_addresses_are_blocked_even_in_lab_mode() {
+        let mut roe = roe();
+        roe.constraints.allow_private_ranges = true;
+        roe.scope.cidrs.push("169.254.0.0/16".to_owned());
+        let scope = CompiledScope::from_roe(&roe).unwrap();
+        for candidate in ["169.254.169.254", "0.0.0.0", "224.0.0.1"] {
+            assert_eq!(
+                scope.check_ip(candidate.parse().unwrap()),
+                ScopeVerdict::OutOfScope(DenyReason::ReservedAddress),
+                "{candidate}"
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_addresses_are_validated_against_the_scope() {
+        let scope = CompiledScope::from_roe(&roe()).unwrap();
+        // Domain-only entries still constrain the resolved address to public space.
+        assert_eq!(
+            scope.check_resolved_ip("169.254.169.254".parse().unwrap()),
+            ScopeVerdict::OutOfScope(DenyReason::ReservedAddress)
+        );
+        assert_eq!(
+            scope.check_resolved_ip("127.0.0.1".parse().unwrap()),
+            ScopeVerdict::OutOfScope(DenyReason::PrivateOrReservedAddress)
+        );
+        // When the RoE declares CIDRs, a hijacked name cannot leave them.
+        assert_eq!(
+            scope.check_resolved_ip("203.0.113.10".parse().unwrap()),
+            ScopeVerdict::InScope
+        );
+        assert_eq!(
+            scope.check_resolved_ip("198.51.100.10".parse().unwrap()),
+            ScopeVerdict::OutOfScope(DenyReason::NotInScope)
+        );
+    }
+
+    #[test]
+    fn resolved_addresses_ignore_cidrs_when_none_are_declared() {
+        let mut roe = roe();
+        roe.scope.cidrs.clear();
+        roe.scope.exclude.cidrs.clear();
+        let scope = CompiledScope::from_roe(&roe).unwrap();
+        assert_eq!(
+            scope.check_resolved_ip("93.184.216.34".parse().unwrap()),
+            ScopeVerdict::InScope
+        );
+        // An IP literal target, however, still needs an explicit CIDR entry.
+        assert_eq!(
+            scope.check_ip("93.184.216.34".parse().unwrap()),
+            ScopeVerdict::OutOfScope(DenyReason::EmptyScope)
+        );
     }
 
     #[test]

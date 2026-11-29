@@ -1,17 +1,18 @@
-# Rules of Engagement — laboratoire local
+# Rules of Engagement — local laboratory
 #
-# À n'utiliser que sur une machine que vous contrôlez. `allow_private_ranges`
-# ouvre explicitement la boucle locale et les plages RFC 1918 ; sans cette clé,
-# le garde-fou les refuse même si elles apparaissent dans `scope.cidrs`.
+# Use this only on a machine you control. `allow_private_ranges` explicitly
+# unlocks the loopback and RFC 1918 ranges; without that key the guard refuses
+# them even when they appear in `scope.cidrs`. Link-local and metadata addresses
+# (169.254.169.254) stay forbidden either way.
 
 apiVersion: aegis.dev/v1
 kind: RulesOfEngagement
 
 metadata:
   engagement: LAB-LOCAL
-  client: Interne
-  operator: kadohack12
-  authorized_by: "Auto-autorisation (laboratoire isolé)"
+  client: Internal
+  operator: secops
+  authorized_by: "Self-authorisation (isolated lab)"
   valid_from: 2026-01-01T00:00:00Z
   valid_until: 2027-12-31T23:59:59Z
 
@@ -20,6 +21,7 @@ scope:
     - localhost
   cidrs:
     - 127.0.0.0/8
+    - "::1/128"
   ports:
     - 80
     - 443
@@ -41,5 +43,5 @@ authorization:
     2: human
     3: forbidden
   approvers:
-    - kadohack12
+    - secops
   hitl: cli

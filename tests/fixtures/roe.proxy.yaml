@@ -1,0 +1,37 @@
+# Fixture RoE for the Docker e2e harness (docker-compose.e2e.yml).
+#
+# Only `target.aegis.test` is in scope, on port 80. No CIDR is declared, so the
+# resolved address of that name is checked against the SSRF backstop only:
+# private ranges are allowed (lab mode), link-local and metadata never are.
+
+apiVersion: aegis.dev/v1
+kind: RulesOfEngagement
+
+metadata:
+  engagement: E2E-PROXY
+  client: AEGIS self-test
+  operator: ci
+  authorized_by: ci
+  valid_from: 2026-01-01T00:00:00Z
+  valid_until: 2027-01-01T00:00:00Z
+
+scope:
+  domains:
+    - target.aegis.test
+  ports:
+    - 80
+  methods:
+    - GET
+    - HEAD
+    - POST
+
+constraints:
+  max_rps: 100
+  allow_private_ranges: true
+
+authorization:
+  tiers:
+    0: auto
+    1: auto
+    2: human
+    3: forbidden

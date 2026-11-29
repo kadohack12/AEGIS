@@ -8,10 +8,56 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Planned
 
-- Transparent guard proxy with DNS pinning (v0.2).
-- Worker dispatch over a job queue (v0.2).
-- pgvector-backed findings and signed audit log (v0.2).
-- Agent registry, handoffs and evidence-only reporting (v0.3).
+- Worker dispatch over a job queue (v0.3).
+- pgvector-backed findings and signed audit log (v0.3).
+- Agent registry, handoffs and evidence-only reporting (v0.4).
+
+## [0.2.0] - 2026-11-29
+
+### Added
+
+- `aegis-guard::proxy`: egress proxy speaking HTTP forward proxying, `CONNECT`
+  tunnelling and SOCKS5 `CONNECT`, with one shared decision pipeline for all
+  three. The hostname is resolved once, **every** returned address is validated
+  against the scope, and the TCP connection is opened to a validated address —
+  never to a second lookup (DNS pinning).
+- `aegis-guard::ratelimit`: token bucket enforcing `constraints.max_rps` and
+  `constraints.max_requests` per proxy, not per connection.
+- `aegis-guard::audit`: JSONL audit trail (stdout, stderr, file or discarded)
+  with one line per proxied request, allowed or blocked, written before the
+  client receives the answer.
+- The circuit breaker is now consulted by the proxy, and upstream 5xx responses
+  feed it.
+- `aegis guard serve` gained `--proxy-listen`, `--socks5-listen` and
+  `--audit-log` (path, `stderr` or `none`).
+- `docker-compose.e2e.yml`, `tests/fixtures/roe.proxy.yaml` and
+  `scripts/e2e-proxy.sh`: a Docker harness proving allowed traffic on the three
+  protocols, refusal of the metadata endpoint, of an out-of-scope name and of a
+  Tier 2 method, absence of any route without the proxy, and the matching audit
+  lines.
+- `deny.toml` plus two CI jobs: `cargo deny check` (advisories, licences, bans,
+  sources) and the egress e2e harness.
+
+### Changed
+
+- Address classification distinguishes **private** (RFC 1918, loopback, CGNAT)
+  from **reserved** (link-local, metadata, unspecified, multicast, broadcast).
+  `allow_private_ranges: true` opens the first class only: the metadata endpoint
+  is refused even in lab mode.
+- The Docker worker sets `HTTP_PROXY`, `HTTPS_PROXY` and `ALL_PROXY` and lives on
+  a network shared with the guard alone; engagement targets sit on a second
+  internal network the worker is not attached to.
+- All source comments, documentation, example RoE files and CLI strings are in
+  English. Commit messages too.
+- `SECURITY.md` points at GitHub private advisories instead of a personal email
+  address.
+- `cargo deny` replaces the "planned" mention in the threat model: the
+  supply-chain check now runs on every push.
+
+### Fixed
+
+- The audit directory is created with the runtime UID in the orchestrator image,
+  so the named volume is writable by the unprivileged guard.
 
 ## [0.1.0] - 2026-11-29
 

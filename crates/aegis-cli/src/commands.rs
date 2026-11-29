@@ -2,9 +2,10 @@ use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::thread;
 
 use aegis_core::{Action, ActionKind, HttpMethod, Intensity, RoE, Target, Tier};
-use aegis_guard::{CompiledScope, PolicyEngine};
+use aegis_guard::{AuditLog, CompiledScope, PolicyEngine, Proxy};
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::cli::{GuardCommand, PolicyCheckArgs, PolicyCommand, RoeCommand};
@@ -206,11 +207,23 @@ fn check(args: &PolicyCheckArgs) -> Result<ExitCode> {
 
 pub fn guard(command: &GuardCommand) -> Result<ExitCode> {
     match command {
-        GuardCommand::Serve { roe, listen } => serve(roe, listen),
+        GuardCommand::Serve {
+            roe,
+            listen,
+            proxy_listen,
+            socks5_listen,
+            audit_log,
+        } => serve(roe, listen, proxy_listen, socks5_listen, audit_log),
     }
 }
 
-fn serve(roe_path: &Path, listen: &str) -> Result<ExitCode> {
+fn serve(
+    roe_path: &Path,
+    listen: &str,
+    proxy_listen: &str,
+    socks5_listen: &str,
+    audit_log: &str,
+) -> Result<ExitCode> {
     let roe = RoE::load(roe_path).with_context(|| format!("loading RoE {}", roe_path.display()))?;
 
     if !roe.is_active_now() {
@@ -221,7 +234,12 @@ fn serve(roe_path: &Path, listen: &str) -> Result<ExitCode> {
         );
     }
 
-    let engine = PolicyEngine::from_roe(&roe).context("compiling the scope")?;
+    let engine = Arc::new(PolicyEngine::from_roe(&roe).context("compiling the scope")?);
+    let audit = open_audit(audit_log)?;
+    let proxy = Arc::new(Proxy::new(Arc::clone(&engine), Arc::new(audit)));
+    spawn_proxy(&proxy, proxy_listen, false)?;
+    spawn_proxy(&proxy, socks5_listen, true)?;
+
     let listener = TcpListener::bind(listen).with_context(|| format!("cannot bind {listen}"))?;
 
     eprintln!(
@@ -230,8 +248,45 @@ fn serve(roe_path: &Path, listen: &str) -> Result<ExitCode> {
     );
     eprintln!("  POST /v1/evaluate   GET /v1/scope   GET /healthz");
 
-    aegis_guard::serve(listener, Arc::new(engine))?;
+    aegis_guard::serve(listener, engine)?;
     Ok(ExitCode::SUCCESS)
+}
+
+fn open_audit(spec: &str) -> Result<AuditLog> {
+    match spec {
+        "none" | "off" => Ok(AuditLog::discard()),
+        "stderr" => Ok(AuditLog::stderr()),
+        path => {
+            AuditLog::file(Path::new(path)).with_context(|| format!("opening the audit log {path}"))
+        }
+    }
+}
+
+fn spawn_proxy(proxy: &Arc<Proxy>, address: &str, socks5: bool) -> Result<()> {
+    if address.eq_ignore_ascii_case("none") {
+        return Ok(());
+    }
+    let listener = TcpListener::bind(address).with_context(|| format!("cannot bind {address}"))?;
+    let bound = listener
+        .local_addr()
+        .map_or_else(|_| address.to_owned(), |addr| addr.to_string());
+    let proxy = Arc::clone(proxy);
+    if socks5 {
+        eprintln!("  SOCKS5 egress proxy on socks5://{bound}");
+        thread::spawn(move || {
+            if let Err(error) = proxy.serve_socks5(listener) {
+                eprintln!("aegis-guard: SOCKS5 proxy stopped: {error}");
+            }
+        });
+    } else {
+        eprintln!("  HTTP/CONNECT egress proxy on http://{bound}");
+        thread::spawn(move || {
+            if let Err(error) = proxy.serve_http(listener) {
+                eprintln!("aegis-guard: HTTP proxy stopped: {error}");
+            }
+        });
+    }
+    Ok(())
 }
 
 pub fn doctor() -> Result<ExitCode> {

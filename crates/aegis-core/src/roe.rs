@@ -552,7 +552,7 @@ kind: RulesOfEngagement
 metadata:
   engagement: ACME-Q4
   client: ACME
-  operator: kadohack12
+  operator: secops
   authorized_by: CISO <ciso@acme.test>
   authorization_ref: PO-2026-0421
   valid_from: 2026-11-01T00:00:00Z
@@ -577,7 +577,7 @@ authorization:
     1: auto
     2: human
     3: forbidden
-  approvers: [kadohack12]
+  approvers: [secops]
   hitl: tui
 "#
         .to_owned()
@@ -601,7 +601,7 @@ authorization:
         let yaml = minimal_yaml()
             .replace("constraints:\n  max_rps: 5\n  max_requests: 20000\n", "")
             .replace(
-                "authorization:\n  tiers:\n    0: auto\n    1: auto\n    2: human\n    3: forbidden\n  approvers: [kadohack12]\n  hitl: tui\n",
+                "authorization:\n  tiers:\n    0: auto\n    1: auto\n    2: human\n    3: forbidden\n  approvers: [secops]\n  hitl: tui\n",
                 "",
             );
         let roe = RoE::from_yaml_str(&yaml).expect("RoE valide");
@@ -620,7 +620,7 @@ authorization:
         let error = RoE::from_yaml_str(&yaml).expect_err("empty scope");
         let violations = match error {
             CoreError::Validation(error) => error,
-            other => panic!("erreur inattendue : {other}"),
+            other => panic!("unexpected error: {other}"),
         };
         assert!(violations
             .violations()
@@ -640,7 +640,7 @@ authorization:
         let error = RoE::from_yaml_str(&yaml).expect_err("invalid document");
         let violations = match error {
             CoreError::Validation(error) => error,
-            other => panic!("erreur inattendue : {other}"),
+            other => panic!("unexpected error: {other}"),
         };
         assert!(
             violations.violations().len() >= 6,
@@ -655,7 +655,7 @@ authorization:
         let error = RoE::from_yaml_str(&yaml).expect_err("CIDR /0 forbidden");
         let violations = match error {
             CoreError::Validation(error) => error,
-            other => panic!("erreur inattendue : {other}"),
+            other => panic!("unexpected error: {other}"),
         };
         assert!(violations
             .violations()

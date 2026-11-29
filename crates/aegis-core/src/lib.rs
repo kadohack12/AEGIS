@@ -17,7 +17,10 @@ pub mod tier;
 pub use action::{Action, ActionKind, Host, HttpMethod, Intensity, Scheme, Target};
 pub use error::{CoreError, TargetError, ValidationError, Violation};
 pub use loop_guard::{LoopDetector, LoopVerdict};
-pub use net::{is_private_or_reserved, validate_domain, validate_scope_pattern};
+pub use net::{
+    classify_address, is_always_blocked, is_private_or_reserved, validate_domain,
+    validate_scope_pattern, AddressClass,
+};
 pub use roe::{
     Authorization, Constraints, Exclusions, HitlMode, Metadata, PortRange, RoE, ScopeSpec,
     ROE_KIND, SUPPORTED_API_VERSION,
