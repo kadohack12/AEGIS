@@ -49,14 +49,33 @@ pub enum Command {
     },
 
     /// Run an autonomous mission against one in-scope target.
+    ///
+    /// `aegis mission --roe … --target …` runs it to completion;
+    /// `aegis mission chat --roe … --target …` opens a live chat instead.
     Mission(MissionArgs),
+
+    /// Local web console: chat, approvals, target graph and the guard stream.
+    Ui(UiArgs),
 
     /// Report on the local environment.
     Doctor,
 }
 
+/// How `aegis mission` drives the run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum MissionMode {
+    /// Run to completion, approvals on the terminal.
+    Run,
+    /// Chat with the planner while it works.
+    Chat,
+}
+
 #[derive(Debug, Args)]
 pub struct MissionArgs {
+    /// `run` (default) or `chat`.
+    #[arg(value_name = "MODE", value_enum, default_value_t = MissionMode::Run)]
+    pub mode: MissionMode,
+
     /// Rules of Engagement file that bounds the mission.
     #[arg(long, value_name = "ROE")]
     pub roe: PathBuf,
@@ -89,6 +108,59 @@ pub struct MissionArgs {
     /// Use the model for extraction instead of the deterministic parser.
     #[arg(long)]
     pub llm_extraction: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct UiArgs {
+    /// Rules of Engagement file that bounds the session.
+    #[arg(long, value_name = "ROE")]
+    pub roe: PathBuf,
+
+    /// Target to audit; defaults to the first in-scope domain.
+    #[arg(long, value_name = "TARGET")]
+    pub target: Option<String>,
+
+    /// Console address. Loopback only unless --allow-remote is given.
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8788")]
+    pub listen: String,
+
+    /// Listen on a non-loopback address. The console is token-only: do not
+    /// expose it without a tunnel or a reverse proxy in front of it.
+    #[arg(long)]
+    pub allow_remote: bool,
+
+    /// Audit trail: a path, `stderr` or `none`.
+    #[arg(long, value_name = "SPEC", default_value = "aegis-audit.jsonl")]
+    pub audit_log: String,
+
+    /// Sign every audit record with this Ed25519 key.
+    #[arg(long, value_name = "PATH")]
+    pub audit_key: Option<PathBuf>,
+
+    /// Address the in-process egress proxy listens on.
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:0")]
+    pub proxy_listen: String,
+
+    /// Engagement identifier; defaults to the RoE engagement name.
+    #[arg(long, value_name = "ID")]
+    pub engagement: Option<String>,
+
+    /// Maximum number of actions the agent may attempt.
+    #[arg(long, value_name = "N", default_value_t = 12)]
+    pub max_steps: usize,
+
+    /// Seconds an operator has to answer an approval before it is refused.
+    #[arg(long, value_name = "SECS", default_value_t = 300)]
+    pub approval_timeout: u64,
+
+    /// Use the model for extraction instead of the deterministic parser.
+    #[arg(long)]
+    pub llm_extraction: bool,
+
+    /// Fixed session token. Only useful for tests: by default one is generated
+    /// and printed at start-up.
+    #[arg(long, value_name = "HEX")]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]

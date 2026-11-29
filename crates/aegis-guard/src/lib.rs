@@ -26,7 +26,7 @@ pub use audit::key::{KeyError, Signer};
 pub use audit::{AuditEntry, AuditLog};
 pub use circuit_breaker::{BreakerConfig, BreakerState, CircuitBreaker, Sample};
 pub use policy::{classify, Assessment, Decision, PolicyEngine};
-pub use proxy::{Denial, Proxy};
+pub use proxy::{Denial, Proxy, ProxyStatus};
 pub use ratelimit::{LimitVerdict, RateLimiter};
 pub use scope::{CompiledScope, DenyReason, DomainRule, ScopeError, ScopeSummary, ScopeVerdict};
 pub use server::{route, serve, GuardServer, Request, Response};

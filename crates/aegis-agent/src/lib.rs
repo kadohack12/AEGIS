@@ -12,6 +12,8 @@
 //!   tool capability at all (indirect prompt injection defence);
 //! * `planner` — the only component allowed to choose an action, and the only
 //!   one that sees a [`aegis_core::LoopDetector`];
+//! * `event` — the live bridge to the terminal chat and the web UI: events
+//!   out, operator commands in, and the state both sides render;
 //! * `memory` — the target graph and semantic memory;
 //! * `evidence` — the rule that no finding exists without a replayable proof.
 //!
@@ -19,6 +21,7 @@
 //! over a restricted runner, never through `docker.sock` and never through
 //! `sh -c`.
 
+pub mod event;
 pub mod evidence;
 pub mod graph;
 pub mod hitl;

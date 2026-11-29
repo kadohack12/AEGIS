@@ -28,8 +28,20 @@ pub enum Decision {
     Abort,
 }
 
+impl Decision {
+    /// Stable lowercase name, for events and reports.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::Abort => "abort",
+        }
+    }
+}
+
 /// What the operator is asked about.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct ApprovalRequest {
     pub engagement: String,
     pub agent: String,
@@ -66,6 +78,31 @@ pub struct RejectAll;
 impl Approver for RejectAll {
     fn ask(&self, _request: &ApprovalRequest) -> Decision {
         Decision::Reject
+    }
+}
+
+/// Asks a live operator through the mission [`Control`](crate::event::Control).
+///
+/// This is the approver used by the web UI and the terminal chat: the request
+/// is published as an event, and the answer arrives as a command. Every failure
+/// mode — timeout, closed UI, abort — is a refusal.
+#[derive(Debug)]
+pub struct ControlApprover {
+    control: std::sync::Arc<crate::event::Control>,
+    timeout: Duration,
+}
+
+impl ControlApprover {
+    #[must_use]
+    pub fn new(control: std::sync::Arc<crate::event::Control>, timeout: Duration) -> Self {
+        Self { control, timeout }
+    }
+}
+
+impl Approver for ControlApprover {
+    fn ask(&self, request: &ApprovalRequest) -> Decision {
+        let id = self.control.begin_approval(request);
+        self.control.wait_decision(id, self.timeout)
     }
 }
 

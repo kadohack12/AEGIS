@@ -8,6 +8,27 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `aegis mission chat`: the mission runs while you watch it, and a typed line
+  steers the planner. `/summary`, `/findings`, `/scope`, `/pause`, `/resume`,
+  `/approve`, `/deny` and `/abort` are answered from the event hub, so they work
+  even while the mission waits for an approval.
+- `aegis ui`: a local web console fed by one SSE stream — live transcript,
+  approval bar for Tier 2/3 actions, target tree, findings with replayable
+  requests, and the proxy's own audit rows with breaker and rate budget. Loopback
+  by default, token on every API call, assets embedded in the binary.
+- `aegis-agent::event`: a typed event hub shared by both surfaces. It folds
+  mission events into a `MissionState` snapshot, fans them out to subscribers,
+  and carries operator commands back to the mission.
+- `docs/web-ui.md`: the console's zones, its HTTP surface, and what it cannot do.
+
+### Security
+
+- Operator chat reaches the planner prompt flattened to a single line and capped
+  at 200 characters: it steers the strategy and cannot pose as a new prompt
+  section. The guard still decides from the RoE file alone.
+- An approval that nobody answers is a refusal, and the resolution is published
+  as an event, so the transcript always shows why an action did not run.
+
 - Signed, tamper-evident audit trail. Every proxy decision is now a record in a
   SHA-256 hash chain, optionally signed with Ed25519. A restarted guard resumes
   the chain instead of starting a new one, and refuses to extend a log whose

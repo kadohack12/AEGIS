@@ -33,6 +33,28 @@ pub struct Endpoint {
     pub status: Option<u16>,
 }
 
+/// One host, flattened for the UI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AssetView {
+    pub host: String,
+    pub services: Vec<ServiceView>,
+    pub endpoints: Vec<EndpointView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ServiceView {
+    pub port: u16,
+    pub protocol: String,
+    pub name: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EndpointView {
+    pub method: String,
+    pub path: String,
+    pub status: Option<u16>,
+}
+
 /// What a merge changed, for the audit trail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MergeStats {
@@ -135,6 +157,41 @@ impl TargetGraph {
     #[must_use]
     pub fn host_count(&self) -> usize {
         self.assets.len()
+    }
+
+    #[must_use]
+    pub fn service_count(&self) -> usize {
+        self.assets.values().map(|asset| asset.services.len()).sum()
+    }
+
+    /// Flat view for the UI: hosts, their services and their endpoints, in a
+    /// shape that serialises straight to JSON.
+    #[must_use]
+    pub fn view(&self) -> Vec<AssetView> {
+        self.assets
+            .values()
+            .map(|asset| AssetView {
+                host: asset.host.clone(),
+                services: asset
+                    .services
+                    .values()
+                    .map(|service| ServiceView {
+                        port: service.port,
+                        protocol: service.protocol.clone(),
+                        name: service.name.clone(),
+                    })
+                    .collect(),
+                endpoints: asset
+                    .endpoints
+                    .values()
+                    .map(|endpoint| EndpointView {
+                        method: endpoint.method.clone(),
+                        path: endpoint.path.clone(),
+                        status: endpoint.status,
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 
     #[must_use]
