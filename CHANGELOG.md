@@ -21,6 +21,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and carries operator commands back to the mission.
 - `docs/web-ui.md`: the console's zones, its HTTP surface, and what it cannot do.
 
+### Added
+
+- `aegis-core::sign`: the Ed25519 primitives shared by the RoE signature and
+  the audit trail, so there is one implementation to audit. `aegis-guard`'s
+  `audit::key` re-exports them under its old path.
+- `aegis roe keygen | sign | verify`: a detached signature over the raw RoE
+  bytes, domain separated with `AEGIS-ROE-v1`.
+- `--pubkey` on `guard serve`, `mission run`, `mission chat` and `ui`: the
+  process refuses to start unless `<ROE>.sig` verifies. Without the flag the RoE
+  is trusted as-is and a warning is printed.
+
 ### Security
 
 - Operator chat reaches the planner prompt flattened to a single line and capped
@@ -47,6 +58,17 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   target and attaches the three archives plus a `SHA256SUMS` file to the
   release. Runnable by hand for an existing tag.
 
+### Added
+
+- `aegis-core::sign`: the Ed25519 primitives shared by the RoE signature and
+  the audit trail, so there is one implementation to audit. `aegis-guard`'s
+  `audit::key` re-exports them under its old path.
+- `aegis roe keygen | sign | verify`: a detached signature over the raw RoE
+  bytes, domain separated with `AEGIS-ROE-v1`.
+- `--pubkey` on `guard serve`, `mission run`, `mission chat` and `ui`: the
+  process refuses to start unless `<ROE>.sig` verifies. Without the flag the RoE
+  is trusted as-is and a warning is printed.
+
 ### Security
 
 - `ed25519-dalek` 3.0 replaces 2.2, which resolves `curve25519-dalek` 5.1.0 and
@@ -55,6 +77,8 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   bump cannot invalidate the audit logs already written.
 - `sha2` 0.11 and `getrandom` 0.3 follow the same bump; `getrandom::getrandom`
   became `getrandom::fill`.
+- A RoE can now be signed, and every front end that enforces it can be told to
+  check the signature before compiling the scope (threat T17).
 
 ### Changed
 
@@ -182,6 +206,17 @@ harness proves the whole path in CI.
 - Documentation: README, architecture, threat model, RoE reference.
 - CI: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`,
   example RoE validation, and both Docker image builds.
+
+### Added
+
+- `aegis-core::sign`: the Ed25519 primitives shared by the RoE signature and
+  the audit trail, so there is one implementation to audit. `aegis-guard`'s
+  `audit::key` re-exports them under its old path.
+- `aegis roe keygen | sign | verify`: a detached signature over the raw RoE
+  bytes, domain separated with `AEGIS-ROE-v1`.
+- `--pubkey` on `guard serve`, `mission run`, `mission chat` and `ui`: the
+  process refuses to start unless `<ROE>.sig` verifies. Without the flag the RoE
+  is trusted as-is and a warning is printed.
 
 ### Security
 

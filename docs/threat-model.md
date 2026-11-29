@@ -44,6 +44,7 @@ protected *from* its own agent.
 | T14 | Malformed input becomes permission | every error path returns `deny`; tests assert it | none |
 | T15 | Supply-chain compromise | `--locked` builds, minimal dependency set, `cargo deny check` in CI (advisories, licences, bans, sources) | no SBOM or artifact signing yet |
 | T16 | Editing or deleting audit records to hide an action | SHA-256 hash chain over every record, Ed25519 signature per record, `aegis audit verify` names the first broken line (exit 5) | an attacker who holds the private key can rewrite the whole trail; the head hash must be quoted in the report to catch a truncated tail |
+| T17 | RoE edited after it was authorised (widened CIDR, moved window) | detached Ed25519 signature over the raw file bytes, domain separated; `--pubkey` makes `guard serve`, `mission` and `ui` refuse to start on a missing or wrong signature | checked at start-up only; `--pubkey` is opt-in, and a long-running process keeps the scope it loaded |
 
 ## Invariants to preserve when contributing
 

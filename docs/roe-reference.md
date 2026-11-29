@@ -96,6 +96,35 @@ tiers:
 A missing key is treated as `forbidden` at runtime, but validation requires all
 four to be present so that the omission is visible in review.
 
+## Signing the RoE
+
+The guard enforces the file it was given; a signature is what proves the file
+is still the one the client authorised. The signature is **detached** and covers
+the raw bytes, so a single changed character — a widened CIDR, a moved
+`valid_until` — invalidates it. A domain prefix (`AEGIS-ROE-v1`) keeps a
+signature made for another purpose from being replayed as a RoE signature.
+
+```bash
+# Once, offline. Writes ops.key (mode 0600, never overwritten) and ops.pub.
+aegis roe keygen --out ops
+
+# Sign; writes a detached ops RoE signature next to the file: roe.yaml.sig
+aegis roe sign examples/roe.example.yaml --key ops.key
+
+# Verify from the public key alone; exit code 0 only if it matches
+aegis roe verify examples/roe.example.yaml --pubkey ops.pub
+```
+
+`guard serve`, `mission run`, `mission chat` and `ui` all accept
+`--pubkey <PUBKEY>` (or `AEGIS_ROE_PUBKEY`). With it, a missing, malformed or
+mismatching `<ROE>.sig` stops the process before the scope is compiled. Without
+it the file is trusted as-is and a warning is printed on stderr.
+
+The signature proves the file is unchanged. It does **not** prove that the
+signer was entitled to authorise the engagement: that stays a human question,
+answered by `authorization.authorized_by` in the file and whatever evidence the
+client keeps.
+
 ## Actions and tiers
 
 | `kind` | Base tier | Port checked |

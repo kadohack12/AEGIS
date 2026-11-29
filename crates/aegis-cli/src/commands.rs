@@ -21,7 +21,63 @@ pub fn roe(command: &RoeCommand) -> Result<ExitCode> {
     match command {
         RoeCommand::Validate { path, json } => validate(path, *json),
         RoeCommand::Show { path, json } => show(path, *json),
+        RoeCommand::Keygen { out } => roe_keygen(out),
+        RoeCommand::Sign { path, key } => roe_sign(path, key),
+        RoeCommand::Verify { path, pubkey } => roe_verify(path, pubkey),
     }
+}
+
+/// Writes `<out>.key` (mode 0600, refuses to overwrite) and `<out>.pub`.
+fn roe_keygen(out: &Path) -> Result<ExitCode> {
+    let (secret, public) = aegis_core::sign::generate_keypair()?;
+    let secret_path = out.with_extension("key");
+    let public_path = out.with_extension("pub");
+    if secret_path.exists() {
+        bail!(
+            "{} already exists: refusing to overwrite a key",
+            secret_path.display()
+        );
+    }
+    let mut file = create_private(&secret_path).with_context(|| {
+        format!(
+            "writing {} (refuses to overwrite an existing key)",
+            secret_path.display()
+        )
+    })?;
+    file.write_all(format!("{secret}\n").as_bytes())
+        .with_context(|| format!("writing {}", secret_path.display()))?;
+    std::fs::write(&public_path, format!("{public}\n"))
+        .with_context(|| format!("writing {}", public_path.display()))?;
+    println!("secret key : {}  (keep it offline)", secret_path.display());
+    println!(
+        "public key : {}  (give it to the guard)",
+        public_path.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn roe_sign(path: &Path, key: &Path) -> Result<ExitCode> {
+    let roe = RoE::load(path)
+        .with_context(|| format!("refusing to sign invalid RoE {}", path.display()))?;
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let secret =
+        std::fs::read_to_string(key).with_context(|| format!("reading {}", key.display()))?;
+    let signature = aegis_core::sign::sign_roe(&bytes, &secret)?;
+    let out = crate::session::roe_signature_path(path);
+    std::fs::write(&out, format!("{signature}\n"))
+        .with_context(|| format!("writing {}", out.display()))?;
+    println!(
+        "signed \"{}\" -> {}",
+        roe.metadata.engagement,
+        out.display()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn roe_verify(path: &Path, pubkey: &Path) -> Result<ExitCode> {
+    crate::session::verify_roe_signature(path, Some(pubkey))?;
+    println!("OK   signature valid for {}", path.display());
+    Ok(ExitCode::SUCCESS)
 }
 
 fn validate(path: &Path, json: bool) -> Result<ExitCode> {
@@ -221,6 +277,7 @@ pub fn guard(command: &GuardCommand) -> Result<ExitCode> {
             socks5_listen,
             audit_log,
             audit_key,
+            pubkey,
         } => serve(
             roe,
             listen,
@@ -228,6 +285,7 @@ pub fn guard(command: &GuardCommand) -> Result<ExitCode> {
             socks5_listen,
             audit_log,
             audit_key.as_deref(),
+            pubkey.as_deref(),
         ),
     }
 }
@@ -392,7 +450,9 @@ fn serve(
     socks5_listen: &str,
     audit_log: &str,
     audit_key: Option<&Path>,
+    pubkey: Option<&Path>,
 ) -> Result<ExitCode> {
+    crate::session::verify_roe_signature(roe_path, pubkey)?;
     let roe = RoE::load(roe_path).with_context(|| format!("loading RoE {}", roe_path.display()))?;
 
     if !roe.is_active_now() {

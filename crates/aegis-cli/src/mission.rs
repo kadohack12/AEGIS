@@ -31,6 +31,7 @@ impl Approver for YesApprover {
 }
 
 pub fn run(args: &MissionArgs) -> Result<ExitCode> {
+    crate::session::verify_roe_signature(&args.roe, args.pubkey.as_deref())?;
     let roe =
         RoE::load(&args.roe).with_context(|| format!("loading RoE {}", args.roe.display()))?;
     let engine = PolicyEngine::from_roe(&roe).context("compiling the scope")?;

@@ -12,6 +12,7 @@ pub mod error;
 pub mod loop_guard;
 pub mod net;
 pub mod roe;
+pub mod sign;
 pub mod tier;
 
 pub use action::{Action, ActionKind, Host, HttpMethod, Intensity, Scheme, Target};
@@ -25,4 +26,5 @@ pub use roe::{
     Authorization, Constraints, Exclusions, HitlMode, Metadata, PortRange, RoE, ScopeSpec,
     ROE_KIND, SUPPORTED_API_VERSION,
 };
+pub use sign::{KeyError, Signer};
 pub use tier::{Approval, Tier};
