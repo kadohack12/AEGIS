@@ -21,5 +21,6 @@
 
 pub mod graph;
 pub mod llm;
+pub mod memory;
 pub mod planner;
 pub mod sanitizer;
