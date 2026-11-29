@@ -1,0 +1,107 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark">
+<title>AEGIS console</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="mark" aria-hidden="true">A</span>
+    <div>
+      <h1>AEGIS</h1>
+      <p class="sub" id="engagement">loading…</p>
+    </div>
+  </div>
+  <div class="chips">
+    <span class="chip" id="chip-role" title="current specialist">role: —</span>
+    <span class="chip" id="chip-state" title="mission status">starting</span>
+    <span class="chip mono" id="chip-target" title="in-scope target">—</span>
+  </div>
+  <div class="controls">
+    <button class="btn" data-action="pause" title="stop proposing new actions">Pause</button>
+    <button class="btn" data-action="resume" title="continue the mission">Resume</button>
+    <button class="btn danger" data-action="abort" title="end the mission">Abort</button>
+  </div>
+</header>
+
+<section class="hitl" id="hitl" hidden aria-live="assertive">
+  <div class="hitl-head">
+    <span class="badge warn" id="hitl-tier">tier 2</span>
+    <strong>Approval required</strong>
+    <span class="hitl-agent" id="hitl-agent"></span>
+  </div>
+  <code class="hitl-cmd" id="hitl-command"></code>
+  <p class="hitl-reason" id="hitl-reason"></p>
+  <div class="hitl-actions">
+    <button class="btn ok" id="hitl-approve">Approve</button>
+    <button class="btn danger" id="hitl-deny">Deny</button>
+    <span class="hitl-note">Silence is a refusal. Nothing runs without you.</span>
+  </div>
+</section>
+
+<main class="grid">
+  <section class="panel chat" aria-label="Chat with the planner">
+    <header class="panel-head">
+      <h2>Planner</h2>
+      <span class="hint">guidance only — the guard still decides</span>
+    </header>
+    <div class="stream" id="chat" role="log" aria-live="polite"></div>
+    <form class="composer" id="composer" autocomplete="off">
+      <input id="message" name="message" type="text" placeholder="Steer the audit, or /summary /findings /scope /pause /resume /abort" aria-label="Message to the planner">
+      <button class="btn primary" type="submit">Send</button>
+    </form>
+  </section>
+
+  <section class="panel graph" aria-label="Target graph and verified findings">
+    <header class="panel-head">
+      <h2>Target &amp; findings</h2>
+      <div class="stats">
+        <span class="stat"><b id="stat-hosts">0</b> hosts</span>
+        <span class="stat"><b id="stat-services">0</b> services</span>
+        <span class="stat"><b id="stat-endpoints">0</b> endpoints</span>
+        <span class="stat"><b id="stat-findings">0</b> verified</span>
+      </div>
+    </header>
+    <div class="split">
+      <div class="tree" id="tree" role="tree" aria-label="Discovered assets"></div>
+      <div class="findings" id="findings" aria-live="polite"></div>
+    </div>
+    <footer class="panel-foot">
+      <a class="btn" href="/api/report.md" download>report.md</a>
+      <a class="btn" href="/api/report.json" download>report.json</a>
+      <span class="hint" id="report-hint">report appears when the mission ends</span>
+    </footer>
+  </section>
+</main>
+
+<section class="panel guard" aria-label="Live guard decisions">
+  <header class="panel-head">
+    <h2>Guard &amp; audit</h2>
+    <div class="stats">
+      <span class="stat">breaker <b id="stat-breaker">closed</b></span>
+      <span class="stat">budget <b id="stat-rps">—</b></span>
+      <span class="stat">issued <b id="stat-issued">0</b></span>
+      <span class="stat">denied <b id="stat-denied">0</b></span>
+    </div>
+  </header>
+  <div class="table-wrap">
+    <table class="stream-table">
+      <thead>
+        <tr><th>#</th><th>time</th><th>verdict</th><th>tier</th><th>request</th><th>reason</th><th>status</th><th>hash</th></tr>
+      </thead>
+      <tbody id="guard"></tbody>
+    </table>
+  </div>
+</section>
+
+<footer class="foot">
+  <span class="hint">loopback only · token required · nothing leaves this machine</span>
+</footer>
+
+<script src="/app.js"></script>
+</body>
+</html>

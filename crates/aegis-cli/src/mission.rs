@@ -2,47 +2,24 @@
 
 use std::io::Write;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_agent::hitl::{ApprovalChannel, Approver, ChannelApprover, Decision};
 use aegis_agent::llm::LlmConfig;
 use aegis_agent::memory::{InMemoryStore, MemoryStore, PostgresStore};
-use aegis_agent::mission::{Gate, GateDecision, Mission, MissionConfig};
+use aegis_agent::mission::{Mission, MissionConfig};
 use aegis_agent::planner::Planner;
 use aegis_agent::report::{render_json, render_markdown, ReportMeta};
 use aegis_agent::sanitizer::Sanitizer;
 use aegis_agent::worker::{Runner, RunnerConfig, WorkerError};
-use aegis_core::{Action, RoE};
-use aegis_guard::{Decision as GuardDecision, PolicyEngine};
+use aegis_core::RoE;
+use aegis_guard::PolicyEngine;
 use anyhow::{anyhow, Context, Result};
 use std::process::ExitCode;
 
 use crate::cli::MissionArgs;
-
-/// The guard, exposed to the mission as the deterministic gate.
-struct GuardGate {
-    engine: PolicyEngine,
-    sequence: AtomicU64,
-}
-
-impl Gate for GuardGate {
-    fn check(&self, action: &Action) -> GateDecision {
-        let assessment = self.engine.assess(action);
-        let allow = assessment.decision != GuardDecision::Deny;
-        GateDecision {
-            allow,
-            requires_human: assessment.decision == GuardDecision::RequireApproval
-                || assessment.tier.as_u8() >= 2,
-            tier: assessment.tier.as_u8(),
-            verdict: assessment.decision.as_str().to_owned(),
-            scope_code: assessment.scope.reason_code().to_owned(),
-            reasons: assessment.reasons.clone(),
-            audit_seq: Some(self.sequence.fetch_add(1, Ordering::SeqCst) + 1),
-        }
-    }
-}
+use crate::session::{describe_scope, now, GuardGate};
 
 /// Approves everything. Only reachable through an explicit `--yes`.
 struct YesApprover;
@@ -111,7 +88,7 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
     let mission_config = MissionConfig {
         engagement: engagement.clone(),
         target: args.target.clone(),
-        scope_summary: scope_summary(&summary),
+        scope_summary: describe_scope(&summary),
         max_steps: args.max_steps,
         max_transport_errors: 3,
     };
@@ -122,10 +99,7 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
         Arc::new(runner),
         sanitizer,
         memory,
-        Arc::new(GuardGate {
-            engine,
-            sequence: AtomicU64::new(0),
-        }),
+        Arc::new(GuardGate::new(engine)),
         approver,
     );
 
@@ -163,31 +137,6 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
 
 fn write_file(path: &Path, contents: &str) -> Result<()> {
     std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
-}
-
-fn now() -> String {
-    time::OffsetDateTime::now_utc()
-        .format(&time::format_description::well_known::Rfc3339)
-        .unwrap_or_else(|_| "unknown".to_owned())
-}
-
-fn scope_summary(summary: &aegis_guard::ScopeSummary) -> String {
-    format!(
-        "domains: {}; cidrs: {}; ports: {}; methods: {}; private ranges: {}",
-        join(&summary.domains),
-        join(&summary.cidrs),
-        join(&summary.ports),
-        join(&summary.methods),
-        summary.allow_private_ranges
-    )
-}
-
-fn join(items: &[String]) -> String {
-    if items.is_empty() {
-        "none".to_owned()
-    } else {
-        items.join(", ")
-    }
 }
 
 /// Reads operator decisions from the terminal while the mission runs.

@@ -84,6 +84,16 @@ pub struct Proxy {
     active: AtomicUsize,
 }
 
+/// What a dashboard may show about the guard.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ProxyStatus {
+    /// `closed`, `open` or `half_open`.
+    pub breaker: String,
+    pub max_rps: u32,
+    pub issued: u64,
+    pub max_requests: Option<u64>,
+}
+
 impl std::fmt::Debug for Proxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Proxy")
@@ -114,6 +124,27 @@ impl Proxy {
     #[must_use]
     pub fn engine(&self) -> &PolicyEngine {
         &self.engine
+    }
+
+    /// Breaker state and rate budget, for a dashboard. Read-only: reading the
+    /// state never changes what the proxy allows.
+    #[must_use]
+    pub fn status(&self) -> ProxyStatus {
+        let breaker = self
+            .breaker
+            .lock()
+            .map_or(crate::circuit_breaker::BreakerState::Closed, |breaker| {
+                breaker.state()
+            });
+        let (issued, max_requests) = self.limiter.lock().map_or((0, None), |limiter| {
+            (limiter.issued(), limiter.max_requests())
+        });
+        ProxyStatus {
+            breaker: breaker.as_str().to_owned(),
+            max_rps: self.engine.constraints().max_rps,
+            issued,
+            max_requests,
+        }
     }
 
     /// Serves HTTP forward proxying and `CONNECT` on `listener`, one thread per

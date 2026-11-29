@@ -39,6 +39,18 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
+    /// Requests issued since start-up.
+    #[must_use]
+    pub const fn issued(&self) -> u64 {
+        self.issued
+    }
+
+    /// Ceiling on the whole engagement, when the RoE sets one.
+    #[must_use]
+    pub const fn max_requests(&self) -> Option<u64> {
+        self.max_requests
+    }
+
     #[must_use]
     pub fn new(max_rps: u32, max_requests: Option<u64>) -> Self {
         let per_second = f64::from(max_rps.max(1));
@@ -71,12 +83,6 @@ impl RateLimiter {
         self.tokens -= 1.0;
         self.issued = self.issued.saturating_add(1);
         LimitVerdict::Allowed
-    }
-
-    /// Requests issued since start-up.
-    #[must_use]
-    pub const fn issued(&self) -> u64 {
-        self.issued
     }
 }
 

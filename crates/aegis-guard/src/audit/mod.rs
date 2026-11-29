@@ -16,7 +16,7 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -132,7 +132,13 @@ struct Sink {
 /// Append-only JSONL sink shared by every proxy thread.
 pub struct AuditLog {
     sink: Mutex<Sink>,
+    /// Called with every record after it is written, so a live UI can show the
+    /// decision without re-reading the file.
+    tap: Option<Tap>,
 }
+
+/// A listener for written records. Never allowed to influence the write.
+pub type Tap = Arc<dyn Fn(&Record) + Send + Sync>;
 
 impl fmt::Debug for AuditLog {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -155,6 +161,7 @@ impl AuditLog {
                 chain,
                 signer: None,
             }),
+            tap: None,
         })
     }
 
@@ -167,6 +174,7 @@ impl AuditLog {
                 chain: Chain::new(),
                 signer: None,
             }),
+            tap: None,
         }
     }
 
@@ -179,7 +187,16 @@ impl AuditLog {
                 chain: Chain::new(),
                 signer: None,
             }),
+            tap: None,
         }
+    }
+
+    /// Watches every record as it is written. The listener cannot block the
+    /// write: it runs after the line is flushed, and its result is ignored.
+    #[must_use]
+    pub fn tap(mut self, listener: impl Fn(&Record) + Send + Sync + 'static) -> Self {
+        self.tap = Some(Arc::new(listener));
+        self
     }
 
     /// Signs every record written from now on.
@@ -231,6 +248,12 @@ impl AuditLog {
         };
         let _ = writeln!(sink.writer, "{line}");
         let _ = sink.writer.flush();
+        if let Some(tap) = &self.tap {
+            let tap = Arc::clone(tap);
+            let record = record.clone();
+            drop(sink);
+            tap(&record);
+        }
     }
 }
 

@@ -2,12 +2,15 @@ use std::process::ExitCode;
 
 use clap::Parser;
 
+mod chat;
 mod cli;
 mod commands;
 mod mission;
+mod session;
 mod tui;
+mod ui;
 
-use cli::{Cli, Command};
+use cli::{Cli, Command, MissionMode};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -18,7 +21,11 @@ fn main() -> ExitCode {
         Command::Policy(command) => commands::policy(command),
         Command::Guard(command) => commands::guard(command),
         Command::Audit(command) => commands::audit(command),
-        Command::Mission(args) => mission::run(args),
+        Command::Mission(args) => match args.mode {
+            MissionMode::Run => mission::run(args),
+            MissionMode::Chat => chat::run(args),
+        },
+        Command::Ui(args) => ui::run(args),
         Command::Tui { roe } => tui::run(roe),
         Command::Doctor => commands::doctor(),
     };

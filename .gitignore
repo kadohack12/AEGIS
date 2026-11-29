@@ -25,3 +25,4 @@ reports/
 audit.key
 *.audit.key
 audit.jsonl
+aegis-audit.jsonl

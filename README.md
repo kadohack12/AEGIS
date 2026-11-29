@@ -230,6 +230,26 @@ bash scripts/e2e-mission.sh
 See [docs/mission.md](docs/mission.md) for the pipeline, the guarantees and every
 environment variable.
 
+### Watching and steering a mission
+
+`aegis mission` prints a progress line and asks on the terminal. Two richer
+surfaces share the same event stream, and neither of them can grant anything the
+guard would refuse:
+
+```bash
+# Terminal chat: type to steer the planner, /summary /findings /approve /deny ...
+aegis mission chat --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/
+
+# Local web console: live transcript, approval bar, findings, guard and audit
+aegis ui --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/ \
+  --listen 127.0.0.1:8788 --audit-log audit.jsonl
+```
+
+The console binds loopback, serves its page from the binary (no CDN, no
+telemetry), and requires a token on every API call. A Tier 2/3 action waits for
+an explicit approve or deny, and silence is a refusal. See
+[docs/web-ui.md](docs/web-ui.md).
+
 ### Docker
 
 ```bash

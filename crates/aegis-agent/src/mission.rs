@@ -17,12 +17,15 @@ use std::sync::Arc;
 
 use aegis_core::Action;
 
+use crate::event::{Control, MissionEvent, OperatorCommand};
 use crate::evidence::{AuditCorrelation, EvidenceBundle, Finding};
 use crate::graph::TargetGraph;
 use crate::hitl::{ApprovalRequest, Approver, Decision};
 use crate::llm::LlmError;
 use crate::memory::{ActionRecord, MemoryStore, Severity};
-use crate::planner::{AgentRole, Planner, PlannerContext, PlannerError, Step, StopReason};
+use crate::planner::{
+    AgentRole, Planner, PlannerContext, PlannerError, Proposal, Step, StopReason,
+};
 use crate::sanitizer::{Sanitizer, ToolOutput};
 use crate::worker::{ToolRequest, WorkerError};
 
@@ -182,7 +185,7 @@ pub fn severity_for(anomaly: &str) -> Severity {
 
 /// Whether the loop should keep going after one action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Control {
+enum Flow {
     Continue,
     Abort,
 }
@@ -205,6 +208,8 @@ pub struct Mission {
     steps: usize,
     denial_count: usize,
     transport_errors: usize,
+    control: Arc<Control>,
+    guidance: Vec<String>,
 }
 
 impl std::fmt::Debug for Mission {
@@ -248,13 +253,28 @@ impl Mission {
             steps: 0,
             denial_count: 0,
             transport_errors: 0,
+            control: Control::detached(),
+            guidance: Vec::new(),
         }
+    }
+
+    /// Attaches the live bridge: events out, operator commands in.
+    #[must_use]
+    pub fn with_control(mut self, control: Arc<Control>) -> Self {
+        self.control = control;
+        self
     }
 
     /// Run until a stop condition. Always returns an outcome: a mission that
     /// fails still has to explain itself.
     pub fn run(&mut self) -> MissionOutcome {
         let stop = self.drive();
+        self.control.publish(MissionEvent::Stopped {
+            reason: stop.as_str().to_owned(),
+            steps: self.steps,
+            denials: self.denial_count,
+            findings: self.findings.len(),
+        });
         if let Err(error) = self.memory.save_graph(&self.config.engagement, &self.graph) {
             self.unverified
                 .push(format!("graph not persisted: {error}"));
@@ -273,13 +293,27 @@ impl Mission {
 
     fn drive(&mut self) -> StopSummary {
         loop {
+            // The only place operator input is read. Nothing typed here can
+            // reach the guard's decision: it lands in the planner prompt.
+            for command in self.control.drain() {
+                self.apply(command);
+            }
+            self.guidance = self.control.take_guidance();
+            if !self.control.wait_until_running() {
+                return StopSummary::Aborted;
+            }
             if self.steps >= self.config.max_steps {
                 return StopSummary::MaxSteps;
             }
             let role = next_role(self.role, &self.graph, &self.findings);
             if role != self.role {
+                let previous = self.role;
                 self.role = role;
                 self.planner.reset_loop_detector();
+                self.control.publish(MissionEvent::Role {
+                    role: role.as_str().to_owned(),
+                    previous: previous.as_str().to_owned(),
+                });
             }
             let context = self.context();
             let step = match self.planner.next(&context) {
@@ -289,7 +323,7 @@ impl Mission {
             match step {
                 Step::Act(proposal) => {
                     self.steps += 1;
-                    if self.act(&proposal.action) == Control::Abort {
+                    if self.act(&proposal) == Flow::Abort {
                         return StopSummary::Aborted;
                     }
                     if self.transport_errors > self.config.max_transport_errors {
@@ -315,13 +349,43 @@ impl Mission {
             graph_summary: self.graph.summary(),
             observations: self.observations.clone(),
             denials: self.denials.clone(),
+            guidance: self.guidance.clone(),
+        }
+    }
+
+    /// Handles one operator command. Guidance steers the planner; it grants
+    /// nothing, and every resulting action is still checked by the gate.
+    fn apply(&mut self, command: OperatorCommand) {
+        match command {
+            OperatorCommand::Chat(text) => self.control.answer_chat(&text),
+            OperatorCommand::Pause => self.control.pause(),
+            OperatorCommand::Resume => self.control.resume_run(),
+            OperatorCommand::Abort => self.control.abort(),
+            // An approval that nobody is waiting for any more: ignore it, the
+            // pending slot is already resolved or was never opened.
+            OperatorCommand::Approve(_) | OperatorCommand::Deny(_) => {}
         }
     }
 
     /// Execute one allowed action. Only the operator can abort from here;
     /// transport failures are counted and judged by the caller.
-    fn act(&mut self, action: &Action) -> Control {
+    fn act(&mut self, proposal: &Proposal) -> Flow {
+        let action = &proposal.action;
+        self.control.publish(MissionEvent::Proposal {
+            role: self.role.as_str().to_owned(),
+            action: action.kind.as_str().to_owned(),
+            target: action.target.to_string(),
+            rationale: proposal.rationale.clone(),
+        });
         let decision = self.gate.check(action);
+        self.control.publish(MissionEvent::Guard {
+            action: action.kind.as_str().to_owned(),
+            target: action.target.to_string(),
+            verdict: decision.verdict.clone(),
+            tier: decision.tier,
+            code: decision.scope_code.clone(),
+            reasons: decision.reasons.clone(),
+        });
         let _ = self.memory.save_action(&ActionRecord {
             engagement: self.config.engagement.clone(),
             agent: self.role.as_str().to_owned(),
@@ -338,7 +402,7 @@ impl Mission {
                 action.signature(),
                 decision.reasons.join("; ")
             ));
-            return Control::Continue;
+            return Flow::Continue;
         }
 
         if decision.requires_human {
@@ -358,9 +422,9 @@ impl Mission {
                 Decision::Approve => {}
                 Decision::Reject => {
                     self.note_denial(format!("{} refused by the operator", action.signature()));
-                    return Control::Continue;
+                    return Flow::Continue;
                 }
-                Decision::Abort => return Control::Abort,
+                Decision::Abort => return Flow::Abort,
             }
         }
 
@@ -376,12 +440,33 @@ impl Mission {
                 self.transport_errors += 1;
                 self.unverified
                     .push(format!("{} failed: {error}", action.signature()));
-                return Control::Continue;
+                return Flow::Continue;
             }
         };
 
+        self.control.publish(MissionEvent::Executed {
+            action: action.kind.as_str().to_owned(),
+            target: action.target.to_string(),
+            status: output.status.unwrap_or(0),
+            bytes_down: output.body.len() as u64,
+            duration_ms: 0,
+        });
+
         let observation = self.sanitizer.sanitize(&output);
         self.graph.merge(&observation);
+        self.control.publish(MissionEvent::Sanitized {
+            observations: observation.endpoints.len() + observation.hosts.len(),
+            anomalies: observation.anomalies.len(),
+            neutralised: observation.injection_markers,
+            note: observation.summary.clone(),
+        });
+        self.control.publish(MissionEvent::Graph {
+            hosts: self.graph.host_count(),
+            services: self.graph.service_count(),
+            endpoints: self.graph.endpoint_count(),
+            summary: self.graph.summary(),
+            assets: self.graph.view(),
+        });
         self.observations.push(observation_summary(&observation));
         if self.observations.len() > 5 {
             self.observations.remove(0);
@@ -405,7 +490,7 @@ impl Mission {
             }
         }
 
-        Control::Continue
+        Flow::Continue
     }
 
     fn record_finding(
@@ -430,6 +515,14 @@ impl Mission {
                         .push(format!("{anomaly}: not stored ({error})"));
                     return;
                 }
+                self.control.publish(MissionEvent::Finding {
+                    id: format!("F{:02}", self.findings.len() + 1),
+                    asset: finding.asset.clone(),
+                    severity: finding.severity.as_str().to_owned(),
+                    title: finding.title.clone(),
+                    replay: finding.evidence.replay_command(),
+                    sha256: finding.evidence.response.body_sha256.clone(),
+                });
                 self.findings.push(finding);
             }
             Err(error) => self
