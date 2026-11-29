@@ -9,6 +9,10 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 
+# `aegis-agent` embeds the schema with include_str!, so the file has to exist
+# in the build context even though the runtime image never reads it.
+COPY docker/postgres/init/ ./docker/postgres/init/
+
 RUN cargo build --release --locked --bin aegis
 
 # ---- runtime -------------------------------------------------------------
