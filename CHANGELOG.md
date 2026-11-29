@@ -6,8 +6,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
 ### Added
 
+- `aegis-agent::event`: a typed event hub shared by both new surfaces. It folds
+  mission events into a `MissionState` snapshot, fans them out to subscribers,
+  and carries operator commands back to the mission.
 - `aegis mission chat`: the mission runs while you watch it, and a typed line
   steers the planner. `/summary`, `/findings`, `/scope`, `/pause`, `/resume`,
   `/approve`, `/deny` and `/abort` are answered from the event hub, so they work
@@ -16,31 +21,15 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   approval bar for Tier 2/3 actions, target tree, findings with replayable
   requests, and the proxy's own audit rows with breaker and rate budget. Loopback
   by default, token on every API call, assets embedded in the binary.
-- `aegis-agent::event`: a typed event hub shared by both surfaces. It folds
-  mission events into a `MissionState` snapshot, fans them out to subscribers,
-  and carries operator commands back to the mission.
-- `docs/web-ui.md`: the console's zones, its HTTP surface, and what it cannot do.
-
-### Added
-
-- `aegis-core::sign`: the Ed25519 primitives shared by the RoE signature and
-  the audit trail, so there is one implementation to audit. `aegis-guard`'s
-  `audit::key` re-exports them under its old path.
-- `aegis roe keygen | sign | verify`: a detached signature over the raw RoE
-  bytes, domain separated with `AEGIS-ROE-v1`.
+- `aegis roe keygen | sign | verify`: a detached Ed25519 signature over the raw
+  RoE bytes, domain separated with `AEGIS-ROE-v1`.
 - `--pubkey` on `guard serve`, `mission run`, `mission chat` and `ui`: the
   process refuses to start unless `<ROE>.sig` verifies. Without the flag the RoE
   is trusted as-is and a warning is printed.
-
-### Security
-
-- Operator chat reaches the planner prompt flattened to a single line and capped
-  at 200 characters: it steers the strategy and cannot pose as a new prompt
-  section. The guard still decides from the RoE file alone.
-- An approval that nobody answers is a refusal, and the resolution is published
-  as an event, so the transcript always shows why an action did not run.
-
-- Signed, tamper-evident audit trail. Every proxy decision is now a record in a
+- `aegis-core::sign`: the key and signature primitives, shared by the RoE
+  signature and the audit trail so there is one implementation to audit.
+  `aegis-guard`'s `audit::key` re-exports them under its old path.
+- Signed, tamper-evident audit trail. Every proxy decision is a record in a
   SHA-256 hash chain, optionally signed with Ed25519. A restarted guard resumes
   the chain instead of starting a new one, and refuses to extend a log whose
   tail does not parse.
@@ -51,34 +40,13 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `--require-signature`, `--expect-count` and `--expect-head` pin what the
   reviewer expects; exit code `5` means "tampered", `1` means "misconfigured".
 - `aegis guard serve --audit-key` (or `AEGIS_AUDIT_KEY`) signs every record.
+- `docs/web-ui.md`: the console's zones, its HTTP surface, and what it cannot do.
 - `docs/audit-log.md`: the record format, the exact hash recipe, what a verified
   trail proves and what it cannot prove.
 - Release workflow: builds `aegis` for `x86_64-unknown-linux-gnu`,
   `aarch64-apple-darwin` and `x86_64-apple-darwin`, packs one tarball per
   target and attaches the three archives plus a `SHA256SUMS` file to the
   release. Runnable by hand for an existing tag.
-
-### Added
-
-- `aegis-core::sign`: the Ed25519 primitives shared by the RoE signature and
-  the audit trail, so there is one implementation to audit. `aegis-guard`'s
-  `audit::key` re-exports them under its old path.
-- `aegis roe keygen | sign | verify`: a detached signature over the raw RoE
-  bytes, domain separated with `AEGIS-ROE-v1`.
-- `--pubkey` on `guard serve`, `mission run`, `mission chat` and `ui`: the
-  process refuses to start unless `<ROE>.sig` verifies. Without the flag the RoE
-  is trusted as-is and a warning is printed.
-
-### Security
-
-- `ed25519-dalek` 3.0 replaces 2.2, which resolves `curve25519-dalek` 5.1.0 and
-  clears RUSTSEC-2026-0620 (a scalar multiplication bug in the AVX-512 backend).
-  Signatures are byte-for-byte unchanged, and a test pins one vector so a future
-  bump cannot invalidate the audit logs already written.
-- `sha2` 0.11 and `getrandom` 0.3 follow the same bump; `getrandom::getrandom`
-  became `getrandom::fill`.
-- A RoE can now be signed, and every front end that enforces it can be told to
-  check the signature before compiling the scope (threat T17).
 
 ### Changed
 
@@ -88,10 +56,24 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `AuditEntry` is deserialisable and rejects unknown fields, so a line with an
   extra key fails verification instead of being quietly ignored.
 
+### Security
+
+- Operator chat reaches the planner prompt flattened to a single line and capped
+  at 200 characters: it steers the strategy and cannot pose as a new prompt
+  section. The guard still decides from the RoE file alone.
+- An approval that nobody answers is a refusal, and the resolution is published
+  as an event, so the transcript always shows why an action did not run.
+- `ed25519-dalek` 3.0 replaces 2.2, which resolves `curve25519-dalek` 5.1.0 and
+  clears RUSTSEC-2026-0620 (a scalar multiplication bug in the AVX-512 backend).
+  Signatures are byte-for-byte unchanged, and a test pins one vector so a future
+  bump cannot invalidate the audit logs already written.
+- `sha2` 0.11 and `getrandom` 0.3 follow the same bump; `getrandom::getrandom`
+  became `getrandom::fill`.
+
 ### Planned
 
-- Job queue across several workers (v0.4).
-- Port-scan and TLS actions in the worker (v0.4).
+- Job queue across several workers.
+- Port-scan and TLS actions in the worker.
 
 ## [0.3.0] - 2026-11-29
 
