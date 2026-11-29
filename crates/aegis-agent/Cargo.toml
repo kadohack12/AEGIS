@@ -12,12 +12,13 @@ repository.workspace = true
 aegis-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
 thiserror.workspace = true
 postgres.workspace = true
 ureq.workspace = true
 
 [dev-dependencies]
-time.workspace = true
 
 [lints]
 workspace = true

@@ -19,9 +19,12 @@
 //! over a restricted runner, never through `docker.sock` and never through
 //! `sh -c`.
 
+pub mod evidence;
 pub mod graph;
+pub mod hitl;
 pub mod llm;
 pub mod memory;
 pub mod planner;
+pub mod report;
 pub mod sanitizer;
 pub mod worker;
