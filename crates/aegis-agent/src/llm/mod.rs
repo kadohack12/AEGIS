@@ -18,7 +18,7 @@ mod mock;
 mod openai;
 
 #[cfg(test)]
-mod test_server;
+pub(crate) mod test_server;
 
 use std::fmt;
 use std::sync::Arc;

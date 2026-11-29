@@ -40,6 +40,9 @@ pub struct ToolOutput {
     pub target: String,
     pub status: Option<u16>,
     pub body: String,
+    /// Set by the worker when it cut the body at its own cap, before the
+    /// sanitizer saw it.
+    pub truncated: bool,
 }
 
 impl ToolOutput {
@@ -54,12 +57,19 @@ impl ToolOutput {
             target: target.into(),
             status: None,
             body: body.into(),
+            truncated: false,
         }
     }
 
     #[must_use]
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = Some(status);
+        self
+    }
+
+    #[must_use]
+    pub fn with_truncated(mut self, truncated: bool) -> Self {
+        self.truncated = truncated;
         self
     }
 }
@@ -245,7 +255,7 @@ impl Sanitizer {
         let mut observation = validate_extraction(&extraction, &mut rejected);
         observation.rejected = rejected;
         observation.injection_markers = cleaned.markers;
-        observation.truncated = cleaned.truncated;
+        observation.truncated = cleaned.truncated || output.truncated;
         observation
     }
 

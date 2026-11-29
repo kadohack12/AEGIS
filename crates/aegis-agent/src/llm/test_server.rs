@@ -101,3 +101,75 @@ fn reason(status: u16) -> &'static str {
         _ => "Unknown",
     }
 }
+
+/// What a [`ProxyServer`] saw.
+#[derive(Debug, Clone)]
+pub struct ProxyCapture {
+    /// The `CONNECT host:port HTTP/1.1` line, or the raw request if the client
+    /// did not tunnel.
+    pub connect_line: String,
+    /// The request that travelled inside the tunnel.
+    pub inner_request: String,
+}
+
+/// A one-shot CONNECT proxy, which is what ureq speaks.
+///
+/// It answers `CONNECT` with `200 Connection Established`, then reads the
+/// tunnelled request and replies to it. A test can therefore assert both that
+/// the client tunneled and what it asked for.
+pub struct ProxyServer {
+    pub url: String,
+    handle: JoinHandle<ProxyCapture>,
+}
+
+impl ProxyServer {
+    pub fn start(reply: Reply) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind proxy");
+        let address = listener.local_addr().expect("proxy address");
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept one connection");
+            let first = read_request(&mut stream);
+            let connect_line = first.lines().next().unwrap_or_default().to_owned();
+            if connect_line.starts_with("CONNECT ") {
+                stream
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                    .expect("acknowledge CONNECT");
+                stream.flush().ok();
+                let inner = read_request(&mut stream);
+                write_response(&mut stream, &reply);
+                ProxyCapture {
+                    connect_line,
+                    inner_request: inner,
+                }
+            } else {
+                write_response(&mut stream, &reply);
+                ProxyCapture {
+                    connect_line,
+                    inner_request: first,
+                }
+            }
+        });
+        Self {
+            url: format!("http://{address}"),
+            handle,
+        }
+    }
+
+    pub fn capture(self) -> ProxyCapture {
+        self.handle.join().expect("proxy thread")
+    }
+}
+
+fn write_response(stream: &mut std::net::TcpStream, reply: &Reply) {
+    let response = format!(
+        "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        reply.status,
+        reason(reply.status),
+        reply.body.len(),
+        reply.body
+    );
+    stream
+        .write_all(response.as_bytes())
+        .expect("write response");
+    stream.flush().ok();
+}
