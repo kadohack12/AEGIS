@@ -33,7 +33,9 @@ impl Approval {
 
 impl fmt::Display for Approval {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        // `f.pad` honours the width and alignment given to `{:<9}`; `write_str`
+        // silently ignores them, which glued labels to their descriptions.
+        f.pad(self.as_str())
     }
 }
 
@@ -134,6 +136,14 @@ mod tests {
         assert!(Tier::T2 < Tier::T3);
         assert_eq!(Tier::T1.max(Tier::T3), Tier::T3);
         assert_eq!(Tier::T3.max(Tier::T0), Tier::T3);
+    }
+
+    #[test]
+    fn approval_display_honours_padding() {
+        assert_eq!(format!("{:<9}", Approval::Auto), "auto     ");
+        assert_eq!(format!("{:<9}", Approval::Forbidden), "forbidden");
+        assert_eq!(format!("{}", Approval::Human), "human");
+        assert_eq!(format!("{:>9}", Approval::Auto), "     auto");
     }
 
     #[test]

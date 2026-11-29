@@ -280,14 +280,7 @@ impl App {
                     Approval::Human => Color::Yellow,
                     Approval::Forbidden => Color::Red,
                 };
-                ListItem::new(Line::from(vec![
-                    Span::styled(
-                        format!("tier {} ", tier.as_u8()),
-                        Style::default().fg(Color::Cyan),
-                    ),
-                    Span::styled(format!("{approval:<10}"), Style::default().fg(colour)),
-                    Span::styled(tier.description(), Style::default().fg(Color::DarkGray)),
-                ]))
+                ListItem::new(policy_line(*tier, approval, colour))
             })
             .collect();
 
@@ -344,6 +337,26 @@ impl App {
     }
 }
 
+/// One row of the policy panel: tier, approval label, description.
+///
+/// The label is padded for alignment, but the separator is an explicit space
+/// of its own: padding alone would glue `forbidden` and `high impact...`
+/// together the day a label reaches the column width.
+fn policy_line(tier: Tier, approval: Approval, colour: Color) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            format!("tier {} ", tier.as_u8()),
+            Style::default().fg(Color::Cyan),
+        ),
+        Span::styled(
+            format!("{:<9}", approval.as_str()),
+            Style::default().fg(colour),
+        ),
+        Span::raw(" "),
+        Span::styled(tier.description(), Style::default().fg(Color::DarkGray)),
+    ])
+}
+
 fn section(title: &str, values: &[String]) -> Line<'static> {
     Line::from(vec![
         Span::styled(format!("{title} : "), Style::default().fg(Color::DarkGray)),
@@ -353,4 +366,53 @@ fn section(title: &str, values: &[String]) -> Line<'static> {
             values.join(", ")
         }),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn text_of(line: &Line<'_>) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn the_policy_panel_separates_every_label_from_its_description() {
+        for tier in Tier::ALL {
+            for approval in [Approval::Auto, Approval::Human, Approval::Forbidden] {
+                let line = policy_line(tier, approval, Color::Green);
+                let text = text_of(&line);
+                let label = approval.as_str();
+                let start = text.find(label).expect("label present");
+                let after = &text[start + label.len()..];
+                assert!(
+                    after.starts_with(' '),
+                    "{label} is glued to its description: {text:?}"
+                );
+                assert_eq!(
+                    after.trim_start(),
+                    tier.description(),
+                    "unexpected text after {label}: {text:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_policy_panel_labels_line_up() {
+        let tier = Tier::T1;
+        let columns: Vec<usize> = [Approval::Auto, Approval::Human, Approval::Forbidden]
+            .iter()
+            .map(|approval| {
+                let text = text_of(&policy_line(tier, *approval, Color::Green));
+                text.find(tier.description())
+                    .unwrap_or_else(|| panic!("description missing in {text:?}"))
+            })
+            .collect();
+        assert_eq!(columns[0], columns[1], "{columns:?}");
+        assert_eq!(columns[1], columns[2], "{columns:?}");
+    }
 }
