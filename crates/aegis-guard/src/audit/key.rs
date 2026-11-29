@@ -75,7 +75,7 @@ fn nibble(byte: u8) -> Result<u8, KeyError> {
 /// 32 bytes from the operating system's cryptographic source.
 pub fn random_seed() -> Result<[u8; 32], KeyError> {
     let mut seed = [0_u8; 32];
-    getrandom::getrandom(&mut seed).map_err(KeyError::Random)?;
+    getrandom::fill(&mut seed).map_err(KeyError::Random)?;
     Ok(seed)
 }
 
@@ -189,6 +189,23 @@ mod tests {
         assert!(verify_hex(&signer.public_hex(), message, &signature).unwrap());
         assert!(!verify_hex(&signer.public_hex(), b"other", &signature).unwrap());
         assert!(!verify_hex(&other.public_hex(), message, &signature).unwrap());
+    }
+
+    #[test]
+    fn signatures_stay_compatible_with_the_records_v0_3_wrote() {
+        // RFC 8032 signatures are deterministic, and `ed25519-dalek` 3 signs
+        // exactly as 2 did. Pinning one vector means a dependency bump cannot
+        // quietly invalidate every audit log already written.
+        let signer = Signer::from_seed(&[7_u8; 32]);
+        assert_eq!(
+            signer.public_hex(),
+            "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
+        );
+        assert_eq!(
+            to_hex(&signer.sign(b"aegis audit record")),
+            "793b34737caf719e0761af21cdd0b692eee93ec01af054f3a86ed39e6b1c3920\
+             b6e52358b717eda23e838e39112dee90732752bef61db197c5a62dd07a9c190f"
+        );
     }
 
     #[test]
