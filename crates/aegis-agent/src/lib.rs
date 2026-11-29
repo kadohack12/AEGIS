@@ -19,5 +19,7 @@
 //! over a restricted runner, never through `docker.sock` and never through
 //! `sh -c`.
 
+pub mod graph;
 pub mod llm;
+pub mod planner;
 pub mod sanitizer;
