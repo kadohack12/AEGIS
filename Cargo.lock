@@ -6,6 +6,7 @@ version = 4
 name = "aegis-agent"
 version = "0.2.0"
 dependencies = [
+ "aegis-core",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
