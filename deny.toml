@@ -20,6 +20,9 @@ allow = [
   "BSD-2-Clause",
   "BSD-3-Clause",
   "CC0-1.0",
+  # Mozilla CA bundle, pulled in by webpki-roots through ureq: permissive, no
+  # copyleft, only covers the trust anchors shipped with the binary.
+  "CDLA-Permissive-2.0",
   "ISC",
   "MIT",
   "MPL-2.0",

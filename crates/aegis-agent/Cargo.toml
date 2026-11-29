@@ -1,0 +1,21 @@
+[package]
+name = "aegis-agent"
+description = "AEGIS agent engine: LLM planning, sanitised observations, memory and verified evidence"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+ureq.workspace = true
+
+[dev-dependencies]
+time.workspace = true
+
+[lints]
+workspace = true

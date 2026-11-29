@@ -1,6 +1,11 @@
 [workspace]
 resolver = "2"
-members = ["crates/aegis-core", "crates/aegis-guard", "crates/aegis-cli"]
+members = [
+    "crates/aegis-core",
+    "crates/aegis-guard",
+    "crates/aegis-agent",
+    "crates/aegis-cli",
+]
 
 [workspace.package]
 version = "0.2.0"
@@ -13,6 +18,7 @@ repository = "https://github.com/kadohack12/AEGIS"
 [workspace.dependencies]
 aegis-core = { path = "crates/aegis-core", version = "0.2.0" }
 aegis-guard = { path = "crates/aegis-guard", version = "0.2.0" }
+aegis-agent = { path = "crates/aegis-agent", version = "0.2.0" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml_ng = "0.10"
@@ -23,6 +29,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
 anyhow = "1.0"
+ureq = { version = "3.2", default-features = false, features = ["rustls", "json"] }
 ratatui = "0.30"
 crossterm = "0.29"
 
