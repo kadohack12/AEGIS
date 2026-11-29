@@ -72,6 +72,8 @@ pub struct SessionConfig {
     /// Where the egress proxy listens. `127.0.0.1:0` picks a free port.
     pub proxy_listen: String,
     pub llm_extraction: bool,
+    /// Public key that must verify `<ROE>.sig`, if one is given.
+    pub pubkey: Option<PathBuf>,
 }
 
 impl Default for SessionConfig {
@@ -86,8 +88,43 @@ impl Default for SessionConfig {
             approval_timeout: 300,
             proxy_listen: "127.0.0.1:0".to_owned(),
             llm_extraction: false,
+            pubkey: None,
         }
     }
+}
+
+/// Refuses to build a session on a RoE that does not match `<ROE>.sig`.
+///
+/// Without a public key the file is trusted as-is — the v0.3 behaviour — but the
+/// operator is told so on stderr. With one, a missing signature, a malformed
+/// one and a wrong one all stop the session before anything is loaded.
+pub fn verify_roe_signature(roe: &Path, pubkey: Option<&Path>) -> Result<()> {
+    let Some(pubkey) = pubkey else {
+        eprintln!("WARNING: RoE signature not checked (no --pubkey), the file is trusted as-is");
+        return Ok(());
+    };
+    let bytes = std::fs::read(roe).with_context(|| format!("reading {}", roe.display()))?;
+    let signature_path = roe_signature_path(roe);
+    let signature = std::fs::read_to_string(&signature_path)
+        .with_context(|| format!("reading {}", signature_path.display()))?;
+    let public =
+        std::fs::read_to_string(pubkey).with_context(|| format!("reading {}", pubkey.display()))?;
+    aegis_core::sign::verify_roe(&bytes, &public, &signature).with_context(|| {
+        format!(
+            "the RoE {} does not match its signature: refusing to start",
+            roe.display()
+        )
+    })?;
+    eprintln!("RoE signature verified against {}", pubkey.display());
+    Ok(())
+}
+
+/// `<ROE>.sig`, next to the RoE file.
+#[must_use]
+pub fn roe_signature_path(roe: &Path) -> PathBuf {
+    let mut name = roe.as_os_str().to_owned();
+    name.push(".sig");
+    PathBuf::from(name)
 }
 
 /// A guard, a proxy, an audit trail and a control hub, ready to run a mission.
@@ -115,6 +152,7 @@ impl Session {
     /// never from the environment, so there is no path to the target that
     /// bypasses the guard.
     pub fn start(config: &SessionConfig, tap: Option<Tap>) -> Result<Self> {
+        verify_roe_signature(&config.roe, config.pubkey.as_deref())?;
         let roe = RoE::load(&config.roe)
             .with_context(|| format!("loading RoE {}", config.roe.display()))?;
         if !roe.is_active_now() {

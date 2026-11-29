@@ -12,6 +12,8 @@ repository.workspace = true
 serde.workspace = true
 serde_yaml_ng.workspace = true
 thiserror.workspace = true
+ed25519-dalek.workspace = true
+getrandom.workspace = true
 ipnet.workspace = true
 time.workspace = true
 

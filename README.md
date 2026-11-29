@@ -152,6 +152,11 @@ cargo build --release
 # 1. Validate the engagement file and print the compiled perimeter
 ./target/release/aegis roe validate examples/roe.example.yaml
 
+# 1b. Sign it offline, then make the guard refuse anything unsigned
+./target/release/aegis roe keygen --out ops             # ops.key, ops.pub
+./target/release/aegis roe sign examples/roe.example.yaml --key ops.key
+./target/release/aegis roe verify examples/roe.example.yaml --pubkey ops.pub
+
 # 2. Ask the guard about a single action
 ./target/release/aegis policy check \
   --roe examples/roe.example.yaml \
@@ -163,7 +168,8 @@ cargo build --release
   --kind http-request --target https://evil.test/ --json
 
 # 4. Run the guard as a local service (evaluation API + egress proxy)
-./target/release/aegis guard serve --roe examples/roe.example.yaml
+#    --pubkey makes it refuse to start unless roe.example.yaml.sig verifies
+./target/release/aegis guard serve --roe examples/roe.example.yaml --pubkey ops.pub
 
 # 5. Send traffic through the proxy: only what the RoE allows gets out
 curl -x http://127.0.0.1:8888 http://acme.example/            # allowed

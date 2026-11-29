@@ -105,6 +105,11 @@ pub struct MissionArgs {
     #[arg(long, value_name = "SECS", default_value_t = 300)]
     pub approval_timeout: u64,
 
+    /// Public key that must verify `<ROE>.sig`, or the mission refuses to
+    /// start. Without it the RoE is trusted as-is, with a warning.
+    #[arg(long, value_name = "PUBKEY")]
+    pub pubkey: Option<PathBuf>,
+
     /// Use the model for extraction instead of the deterministic parser.
     #[arg(long)]
     pub llm_extraction: bool,
@@ -153,6 +158,11 @@ pub struct UiArgs {
     #[arg(long, value_name = "SECS", default_value_t = 300)]
     pub approval_timeout: u64,
 
+    /// Public key that must verify `<ROE>.sig`, or the console refuses to
+    /// start. Without it the RoE is trusted as-is, with a warning.
+    #[arg(long, value_name = "PUBKEY")]
+    pub pubkey: Option<PathBuf>,
+
     /// Use the model for extraction instead of the deterministic parser.
     #[arg(long)]
     pub llm_extraction: bool,
@@ -181,6 +191,31 @@ pub enum RoeCommand {
         /// Emit JSON instead of YAML.
         #[arg(long)]
         json: bool,
+    },
+
+    /// Generate an Ed25519 keypair: `<OUT>.key` (secret) and `<OUT>.pub`.
+    Keygen {
+        /// Prefix of the two files; refuses to overwrite an existing key.
+        #[arg(long, value_name = "OUT")]
+        out: PathBuf,
+    },
+
+    /// Sign a RoE: writes the detached signature to `<ROE>.sig`.
+    Sign {
+        #[arg(value_name = "ROE")]
+        path: PathBuf,
+        /// Secret key produced by `roe keygen`.
+        #[arg(long, value_name = "KEY")]
+        key: PathBuf,
+    },
+
+    /// Verify a RoE against `<ROE>.sig`; exit code 0 only if it matches.
+    Verify {
+        #[arg(value_name = "ROE")]
+        path: PathBuf,
+        /// Public key produced by `roe keygen`.
+        #[arg(long, value_name = "PUBKEY")]
+        pubkey: PathBuf,
     },
 }
 
@@ -249,6 +284,11 @@ pub enum GuardCommand {
         /// Ed25519 secret key (64 hex characters) that signs every record.
         #[arg(long, value_name = "PATH", env = "AEGIS_AUDIT_KEY")]
         audit_key: Option<PathBuf>,
+
+        /// Public key: refuse to start unless `<ROE>.sig` verifies against it.
+        /// Without it the RoE is trusted as-is and a warning is printed.
+        #[arg(long, value_name = "PUBKEY", env = "AEGIS_ROE_PUBKEY")]
+        pubkey: Option<PathBuf>,
     },
 }
 

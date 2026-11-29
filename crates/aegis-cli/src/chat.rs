@@ -26,6 +26,7 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
         approval_timeout: args.approval_timeout,
         proxy_listen: "127.0.0.1:0".to_owned(),
         llm_extraction: args.llm_extraction,
+        pubkey: args.pubkey.clone(),
     };
 
     let session = Arc::new(Session::start(&config, None)?);

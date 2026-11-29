@@ -214,6 +214,7 @@ pub fn run(args: &UiArgs) -> anyhow::Result<std::process::ExitCode> {
         approval_timeout: args.approval_timeout,
         proxy_listen: args.proxy_listen.clone(),
         llm_extraction: args.llm_extraction,
+        pubkey: args.pubkey.clone(),
     };
 
     let session = Arc::new(Session::start(&config, Some(tap))?);
