@@ -6,11 +6,38 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Signed, tamper-evident audit trail. Every proxy decision is now a record in a
+  SHA-256 hash chain, optionally signed with Ed25519. A restarted guard resumes
+  the chain instead of starting a new one, and refuses to extend a log whose
+  tail does not parse.
+- `aegis audit keygen`: writes a 32-byte Ed25519 seed with mode 0600 and prints
+  the public half, ready to paste into a report.
+- `aegis audit verify`: walks a JSONL trail, checks every link, hash and
+  signature, and names the first line that no longer adds up. `--pubkey`,
+  `--require-signature`, `--expect-count` and `--expect-head` pin what the
+  reviewer expects; exit code `5` means "tampered", `1` means "misconfigured".
+- `aegis guard serve --audit-key` (or `AEGIS_AUDIT_KEY`) signs every record.
+- `docs/audit-log.md`: the record format, the exact hash recipe, what a verified
+  trail proves and what it cannot prove.
+- Release workflow: builds `aegis` for `x86_64-unknown-linux-gnu`,
+  `aarch64-apple-darwin` and `x86_64-apple-darwin`, packs one tarball per
+  target and attaches the three archives plus a `SHA256SUMS` file to the
+  release. Runnable by hand for an existing tag.
+
+### Changed
+
+- The audit trail is now one JSON object per line with `seq`, `prev`, `ts_ms`,
+  `hash`, `sig` and `key` around the decision, which moved under `entry`. The
+  decision fields themselves are unchanged.
+- `AuditEntry` is deserialisable and rejects unknown fields, so a line with an
+  extra key fails verification instead of being quietly ignored.
+
 ### Planned
 
 - Job queue across several workers (v0.4).
 - Port-scan and TLS actions in the worker (v0.4).
-- Signed, tamper-evident audit log (v0.4).
 
 ## [0.3.0] - 2026-11-29
 

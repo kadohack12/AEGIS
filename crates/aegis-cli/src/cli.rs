@@ -37,6 +37,10 @@ pub enum Command {
     #[command(subcommand)]
     Guard(GuardCommand),
 
+    /// Create or verify the signed audit trail.
+    #[command(subcommand)]
+    Audit(AuditCommand),
+
     /// Interactive terminal dashboard.
     Tui {
         /// Rules of Engagement file to watch.
@@ -169,5 +173,50 @@ pub enum GuardCommand {
         /// JSONL audit trail: a path, `stderr` or `none`.
         #[arg(long, value_name = "PATH", default_value = "stderr")]
         audit_log: String,
+
+        /// Ed25519 secret key (64 hex characters) that signs every record.
+        #[arg(long, value_name = "PATH", env = "AEGIS_AUDIT_KEY")]
+        audit_key: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AuditCommand {
+    /// Generate an Ed25519 key pair for signing the audit trail.
+    Keygen {
+        /// Where to write the secret key. Created with mode 0600.
+        #[arg(long, value_name = "PATH", default_value = "audit.key")]
+        out: PathBuf,
+
+        /// Overwrite an existing key file.
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Walk a JSONL audit trail and check every link, hash and signature.
+    Verify {
+        /// The trail written by `aegis guard serve --audit-log`.
+        #[arg(long, value_name = "PATH")]
+        log: PathBuf,
+
+        /// Expected signer, as hex. Records signed by another key are refused.
+        #[arg(long, value_name = "HEX", env = "AEGIS_AUDIT_PUBKEY")]
+        pubkey: Option<String>,
+
+        /// Fail when a record carries no signature.
+        #[arg(long)]
+        require_signature: bool,
+
+        /// Expected number of records: catches a truncated tail.
+        #[arg(long, value_name = "N")]
+        expect_count: Option<usize>,
+
+        /// Expected head hash: catches a truncated or extended tail.
+        #[arg(long, value_name = "HEX")]
+        expect_head: Option<String>,
+
+        /// Machine-readable report.
+        #[arg(long)]
+        json: bool,
     },
 }

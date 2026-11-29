@@ -1,0 +1,126 @@
+name: Release
+
+# Builds the `aegis` binary on the platforms we can test, packs one tarball per
+# target with the licence and the changelog, and attaches everything plus a
+# SHA256SUMS file to the release. Runs when a release is published, or by hand
+# for a tag that already exists.
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to build and attach the binaries to (for example v0.3.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  TAG: ${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          # Both macOS builds run on the arm64 image: the Rust target and the
+          # macOS SDK cover x86_64 from there, and macos-13 is being retired.
+          - target: aarch64-apple-darwin
+            os: macos-14
+          - target: x86_64-apple-darwin
+            os: macos-14
+
+    steps:
+      - name: Check out the tagged source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Install the Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache the build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Build
+        run: cargo build --release --locked --bin aegis --target ${{ matrix.target }}
+
+      - name: Smoke-test the binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/aegis"
+          "$bin" --version
+          "$bin" roe validate examples/roe.lab.yaml
+
+      - name: Pack
+        shell: bash
+        run: |
+          set -euo pipefail
+          name="aegis-${TAG}-${{ matrix.target }}"
+          stage="dist/${name}"
+          mkdir -p "$stage"
+          cp "target/${{ matrix.target }}/release/aegis" "$stage/aegis"
+          cp README.md LICENSE CHANGELOG.md "$stage/"
+          tar -C dist -czf "dist/${name}.tar.gz" "$name"
+          rm -rf "$stage"
+          ls -l dist
+
+      - name: Upload the tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: attach to the release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download every tarball
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Build SHA256SUMS
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          ls -l
+          python3 - <<'PY'
+          import hashlib, pathlib
+          lines = []
+          for path in sorted(pathlib.Path(".").glob("*.tar.gz")):
+              digest = hashlib.sha256(path.read_bytes()).hexdigest()
+              lines.append(f"{digest}  {path.name}")
+          pathlib.Path("SHA256SUMS").write_text("\n".join(lines) + "\n")
+          print("\n".join(lines))
+          PY
+
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # --clobber makes a re-run replace the assets instead of failing.
+          gh release upload "${TAG}" dist/*.tar.gz dist/SHA256SUMS \
+            --clobber --repo "${GITHUB_REPOSITORY}"
+          gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" --json assets \
+            --jq '.assets[] | "\(.name)  \(.size) bytes"'

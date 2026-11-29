@@ -315,15 +315,43 @@ Every request, whatever the protocol, goes through the same pipeline:
 4. the outcome is appended to the audit trail before the client sees it.
 
 ```json
-{"ts_ms":1795947395695,"engagement":"LOCAL-PROXY","protocol":"http","method":"GET",
- "host":"localhost","port":9000,"resolved":["127.0.0.1:9000"],"tier":1,
- "verdict":"allow","code":"in_scope","status":200,"bytes_up":97,"bytes_down":198,
- "duration_ms":1}
+{"seq":1,"prev":"0000000000000000000000000000000000000000000000000000000000000000",
+ "ts_ms":1795947395695,
+ "entry":{"ts_ms":1795947395695,"engagement":"LOCAL-PROXY","protocol":"http",
+          "method":"GET","host":"localhost","port":9000,"resolved":["127.0.0.1:9000"],
+          "tier":1,"verdict":"allow","code":"in_scope","status":200,
+          "bytes_up":97,"bytes_down":198,"duration_ms":1},
+ "hash":"9d0f…","sig":"4a1c…","key":"eb40…"}
 ```
 
 `scripts/e2e-proxy.sh` proves all of this inside Docker: allowed traffic on the
 three protocols, refused metadata endpoint, refused out-of-scope name, refused
 Tier 2 method, no route without the proxy, and the matching audit lines.
+
+### Signed audit trail
+
+Each line above is a record in a SHA-256 hash chain, and each record can carry
+an Ed25519 signature over its own hash. A reviewer needs one command and one
+public key to check that nothing was edited, removed or reordered:
+
+```bash
+aegis audit keygen --out engagement.key          # secret half, mode 0600
+aegis guard serve --roe engagement.yaml --audit-log audit.jsonl \
+                  --audit-key engagement.key      # every record signed
+
+aegis audit verify --log audit.jsonl --pubkey <hex> --require-signature
+# records   : 42
+# signed    : 42/42
+# head      : f36a97e8…
+# status    : verified
+```
+
+An edited record, a deleted one, a swapped pair or a re-hashed rewrite all fail
+with the line number and exit code `5`. A truncated tail is caught by quoting
+the head hash: `--expect-head f36a97e8… --expect-count 42`.
+
+The format, the exact hash recipe and the limits of what this proves are in
+[docs/audit-log.md](docs/audit-log.md).
 
 ## The Rules of Engagement
 
@@ -386,14 +414,15 @@ Full field reference: [docs/roe-reference.md](docs/roe-reference.md).
 │   └── aegis-cli/         # `aegis` binary (CLI + TUI)
 ├── docker/                # orchestrator + worker images, Postgres/pgvector schema
 ├── examples/              # roe.example.yaml, roe.lab.yaml
-├── docs/                  # architecture, threat model, RoE reference
+├── docs/                  # architecture, mission, audit log, threat model, RoE
 ├── tests/fixtures/        # RoE used by the Docker e2e harness
 ├── scripts/e2e-proxy.sh   # end-to-end proof of the egress proxy
-├── scripts/e2e-mission.sh # offline mission: fake target + proxy + mock model
+├── scripts/e2e-mission.sh # offline mission + signed trail, tamper checks
 ├── deny.toml              # cargo-deny policy (advisories, licences, sources)
 ├── docker-compose.yml
 ├── docker-compose.e2e.yml
-└── .github/workflows/     # fmt - clippy - test - deny - e2e - docker build
+├── .github/workflows/     # fmt - clippy - test - deny - e2e - docker - release
+└── crates/aegis-cli/tests/# CLI contract tests (audit keygen / verify)
 ```
 
 ## Roadmap
@@ -403,7 +432,7 @@ Full field reference: [docs/roe-reference.md](docs/roe-reference.md).
 | **v0.1** | Guardrails & CLI | RoE parser + validator, deterministic scope matcher, tier policy, circuit breaker, evaluation service, TUI, CI. |
 | **v0.2** | Egress proxy | HTTP/CONNECT/SOCKS5 proxy with DNS pinning and per-address validation, global rate limiter, JSONL audit trail, Docker e2e proof, `cargo deny` in CI. |
 | **v0.3** | Agent & mission | Provider-agnostic LLM client, prompt-injection sanitizer, target graph, role-scoped planner, pgvector memory, restricted worker, HITL approvals, verified-only evidence, Markdown/JSON reports, offline mission e2e. **← you are here** |
-| **v0.4** | Dispatch & scale | Job queue across several workers, port-scan and TLS actions, signed audit log, agent registry |
+| **v0.4** | Dispatch & scale | Signed audit trail ✅, job queue across several workers, port-scan and TLS actions, agent registry |
 
 Non-goals, stated up front: AEGIS will not ship exploit payloads, will not run
 outside a declared window, and will not produce a finding without evidence.

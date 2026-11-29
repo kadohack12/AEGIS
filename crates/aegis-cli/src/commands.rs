@@ -1,3 +1,5 @@
+use std::fs::{File, OpenOptions};
+use std::io::{BufReader, Write};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::ExitCode;
@@ -5,10 +7,15 @@ use std::sync::Arc;
 use std::thread;
 
 use aegis_core::{Action, ActionKind, HttpMethod, Intensity, RoE, Target, Tier};
-use aegis_guard::{AuditLog, CompiledScope, PolicyEngine, Proxy};
+use aegis_guard::audit::key;
+use aegis_guard::{AuditLog, CompiledScope, Options, PolicyEngine, Proxy, Signer, VerifyError};
 use anyhow::{anyhow, bail, Context, Result};
+use serde_json::json;
 
-use crate::cli::{GuardCommand, PolicyCheckArgs, PolicyCommand, RoeCommand};
+use crate::cli::{AuditCommand, GuardCommand, PolicyCheckArgs, PolicyCommand, RoeCommand};
+
+/// Exit code of a trail that fails verification, distinct from a usage error.
+pub const TAMPERED: u8 = 5;
 
 pub fn roe(command: &RoeCommand) -> Result<ExitCode> {
     match command {
@@ -213,8 +220,169 @@ pub fn guard(command: &GuardCommand) -> Result<ExitCode> {
             proxy_listen,
             socks5_listen,
             audit_log,
-        } => serve(roe, listen, proxy_listen, socks5_listen, audit_log),
+            audit_key,
+        } => serve(
+            roe,
+            listen,
+            proxy_listen,
+            socks5_listen,
+            audit_log,
+            audit_key.as_deref(),
+        ),
     }
+}
+
+pub fn audit(command: &AuditCommand) -> Result<ExitCode> {
+    match command {
+        AuditCommand::Keygen { out, force } => keygen(out, *force),
+        AuditCommand::Verify {
+            log,
+            pubkey,
+            require_signature,
+            expect_count,
+            expect_head,
+            json,
+        } => verify_trail(
+            log,
+            pubkey.as_deref(),
+            *require_signature,
+            *expect_count,
+            expect_head.as_deref(),
+            *json,
+        ),
+    }
+}
+
+fn keygen(out: &Path, force: bool) -> Result<ExitCode> {
+    if out.exists() && !force {
+        bail!(
+            "{} already exists: pass --force to replace it",
+            out.display()
+        );
+    }
+
+    let seed = key::random_seed().context("asking the operating system for randomness")?;
+    let signer = Signer::from_seed(&seed);
+
+    let mut file =
+        create_private(out).with_context(|| format!("creating the key file {}", out.display()))?;
+    writeln!(file, "{}", key::to_hex(&seed))
+        .with_context(|| format!("writing {}", out.display()))?;
+    file.sync_all().ok();
+    restrict_to_owner(out)?;
+
+    println!("secret key : {} (mode 0600)", out.display());
+    println!("public key : {}", signer.public_hex());
+    println!();
+    println!(
+        "sign       : aegis guard serve --roe <roe> --audit-log audit.jsonl --audit-key {}",
+        out.display()
+    );
+    println!(
+        "verify     : aegis audit verify --log audit.jsonl --pubkey {}",
+        signer.public_hex()
+    );
+    Ok(ExitCode::SUCCESS)
+}
+
+fn verify_trail(
+    log: &Path,
+    pubkey: Option<&str>,
+    require_signature: bool,
+    expect_count: Option<usize>,
+    expect_head: Option<&str>,
+    json_output: bool,
+) -> Result<ExitCode> {
+    let file = File::open(log).with_context(|| format!("opening {}", log.display()))?;
+    let options = Options {
+        key: pubkey,
+        require_signature,
+        expect_count,
+        expect_head,
+    };
+
+    let outcome = aegis_guard::audit::verify(BufReader::new(file), options);
+
+    match outcome {
+        Ok(report) => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "log": log.display().to_string(),
+                        "status": "verified",
+                        "records": report.records,
+                        "signed": report.signed,
+                        "signer": report.key,
+                        "head": report.head,
+                    }))?
+                );
+            } else {
+                println!("log       : {}", log.display());
+                println!("records   : {}", report.records);
+                println!("signed    : {}/{}", report.signed, report.records);
+                println!(
+                    "signer    : {}",
+                    report.key.as_deref().unwrap_or("unsigned trail")
+                );
+                println!("head      : {}", report.head);
+                println!("status    : verified");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(VerifyError::Io(source)) => {
+            Err(anyhow!(source)).with_context(|| format!("reading {}", log.display()))
+        }
+        Err(error) => {
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "log": log.display().to_string(),
+                        "status": "tampered",
+                        "detail": error.to_string(),
+                    }))?
+                );
+            }
+            eprintln!("tampered  : {error}");
+            Ok(ExitCode::from(TAMPERED))
+        }
+    }
+}
+
+/// Creates a file only its owner can read.
+#[cfg(unix)]
+fn create_private(path: &Path) -> std::io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn create_private(path: &Path) -> std::io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+}
+
+/// Tightens the mode even when the file already existed.
+#[cfg(unix)]
+fn restrict_to_owner(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::Permissions::from_mode(0o600);
+    std::fs::set_permissions(path, mode)
+        .with_context(|| format!("setting mode 0600 on {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 fn serve(
@@ -223,6 +391,7 @@ fn serve(
     proxy_listen: &str,
     socks5_listen: &str,
     audit_log: &str,
+    audit_key: Option<&Path>,
 ) -> Result<ExitCode> {
     let roe = RoE::load(roe_path).with_context(|| format!("loading RoE {}", roe_path.display()))?;
 
@@ -235,7 +404,7 @@ fn serve(
     }
 
     let engine = Arc::new(PolicyEngine::from_roe(&roe).context("compiling the scope")?);
-    let audit = open_audit(audit_log)?;
+    let audit = open_audit(audit_log, audit_key)?;
     let proxy = Arc::new(Proxy::new(Arc::clone(&engine), Arc::new(audit)));
     spawn_proxy(&proxy, proxy_listen, false)?;
     spawn_proxy(&proxy, socks5_listen, true)?;
@@ -252,14 +421,39 @@ fn serve(
     Ok(ExitCode::SUCCESS)
 }
 
-fn open_audit(spec: &str) -> Result<AuditLog> {
-    match spec {
-        "none" | "off" => Ok(AuditLog::discard()),
-        "stderr" => Ok(AuditLog::stderr()),
-        path => {
-            AuditLog::file(Path::new(path)).with_context(|| format!("opening the audit log {path}"))
+fn open_audit(spec: &str, audit_key: Option<&Path>) -> Result<AuditLog> {
+    let signer = match audit_key {
+        Some(path) => Some(
+            Signer::from_file(path)
+                .with_context(|| format!("reading the audit key {}", path.display()))?,
+        ),
+        None => None,
+    };
+
+    let log = match spec {
+        "none" | "off" => AuditLog::discard(),
+        "stderr" => AuditLog::stderr(),
+        path => AuditLog::file(Path::new(path))
+            .with_context(|| format!("opening the audit log {path}"))?,
+    };
+
+    let log = match signer {
+        Some(signer) => {
+            eprintln!(
+                "  audit trail signed with ed25519 key {}",
+                signer.public_hex()
+            );
+            log.signed(signer)
         }
-    }
+        None => {
+            if !matches!(spec, "none" | "off") {
+                eprintln!("  audit trail is chained but unsigned: pass --audit-key to sign it");
+            }
+            log
+        }
+    };
+
+    Ok(log)
 }
 
 fn spawn_proxy(proxy: &Arc<Proxy>, address: &str, socks5: bool) -> Result<()> {

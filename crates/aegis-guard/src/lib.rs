@@ -21,6 +21,8 @@ pub mod ratelimit;
 pub mod scope;
 pub mod server;
 
+pub use audit::chain::{Chain, Options, Record, Report, VerifyError};
+pub use audit::key::{KeyError, Signer};
 pub use audit::{AuditEntry, AuditLog};
 pub use circuit_breaker::{BreakerConfig, BreakerState, CircuitBreaker, Sample};
 pub use policy::{classify, Assessment, Decision, PolicyEngine};

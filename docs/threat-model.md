@@ -9,7 +9,7 @@ protected *from* its own agent.
 | Asset | Why it matters |
 | --- | --- |
 | The signed RoE | it is the legal mandate; widening it silently is the worst failure |
-| The action audit trail | without it, there is no way to prove what happened |
+| The action audit trail | without it, there is no way to prove what happened; the chain and the signature are what make it evidence |
 | Third-party systems | an out-of-scope request can harm a client's neighbour |
 | Operator credentials | the worker may hold API keys or session tokens |
 | Findings and evidence | they contain sensitive target data |
@@ -43,6 +43,7 @@ protected *from* its own agent.
 | T13 | Stale authorisation | `valid_from`/`valid_until` checked at start-up; `guard serve` refuses outside the window | a long-running process keeps its in-memory scope — restart on RoE change |
 | T14 | Malformed input becomes permission | every error path returns `deny`; tests assert it | none |
 | T15 | Supply-chain compromise | `--locked` builds, minimal dependency set, `cargo deny check` in CI (advisories, licences, bans, sources) | no SBOM or artifact signing yet |
+| T16 | Editing or deleting audit records to hide an action | SHA-256 hash chain over every record, Ed25519 signature per record, `aegis audit verify` names the first broken line (exit 5) | an attacker who holds the private key can rewrite the whole trail; the head hash must be quoted in the report to catch a truncated tail |
 
 ## Invariants to preserve when contributing
 

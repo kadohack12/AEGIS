@@ -17,6 +17,7 @@ fn main() -> ExitCode {
         Command::Roe(command) => commands::roe(command),
         Command::Policy(command) => commands::policy(command),
         Command::Guard(command) => commands::guard(command),
+        Command::Audit(command) => commands::audit(command),
         Command::Mission(args) => mission::run(args),
         Command::Tui { roe } => tui::run(roe),
         Command::Doctor => commands::doctor(),

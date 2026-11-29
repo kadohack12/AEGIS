@@ -20,3 +20,8 @@ venv/
 *.log
 reports/
 .scope.local.*
+
+# Audit trail material: never commit a signing key or an engagement trail
+audit.key
+*.audit.key
+audit.jsonl
