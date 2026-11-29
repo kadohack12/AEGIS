@@ -7,7 +7,7 @@
 [![CI](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml/badge.svg)](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.84%2B-orange.svg)](rust-toolchain.toml)
-[![Status](https://img.shields.io/badge/status-v0.3%20mission%20engine-yellow.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/status-v0.5%20agentic%20mission%20engine-yellow.svg)](#roadmap)
 
 [Why](#why-aegis) · [Security model](#the-security-model) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Mission](#running-a-mission) · [RoE format](#the-rules-of-the-engagement) · [Roadmap](#roadmap)
 
@@ -19,6 +19,18 @@ AEGIS is an orchestration layer for AI-driven security audits. It gives an agent
 real tooling, then puts a deterministic guard between that agent and the
 network. Every action is checked against a signed **Rules of Engagement** file
 before it runs, and the check is plain Rust — not a sentence in a prompt.
+
+```console
+$ aegis worker serve &                       # the only process that executes
+$ aegis lab --target http://192.168.1.10:8080/
+no RoE file: synthesising a `lab` engagement (the guard is unchanged)
+console : http://127.0.0.1:8788/?token=…
+```
+
+The agent gets a target, a scope and real tools — `http_request`,
+`worker_shell`, file reads and writes — and every tool call is judged by the
+guard before anything runs. A refusal comes back to the model as text, so it
+pivots instead of dying. See [docs/quickstart.md](docs/quickstart.md).
 
 ```console
 $ aegis policy check --roe examples/roe.example.yaml \
@@ -197,33 +209,58 @@ sanitizer reduces the output to typed facts, and a finding is stored only if its
 evidence verifies.
 
 ```bash
-# 1. The egress proxy must be running: the worker refuses to start without it.
+# 1. The worker: the only process that runs commands (argv only, no shell).
+./target/release/aegis worker serve --workspace /tmp/aegis-workspace &
+
+# 2. Optional: a standalone guard. Without AEGIS_EGRESS_PROXY the mission runs
+#    its own in-process proxy; with it, this process is the chokepoint and its
+#    trail is the one you archive.
 ./target/release/aegis guard serve --roe examples/roe.lab.yaml \
   --listen 127.0.0.1:8787 --proxy-listen 127.0.0.1:8888 --audit-log audit.jsonl &
-
-# 2. Point the agent at a model (OpenAI, OpenRouter, Ollama, vLLM or Anthropic).
 export AEGIS_EGRESS_PROXY=127.0.0.1:8888
+
+# 3. Point the agent at a model. A config file works too:
+#    ~/.config/aegis/config.toml, see examples/config.example.toml
 export AEGIS_LLM_PROVIDER=openrouter
 export AEGIS_LLM_MODEL=anthropic/claude-sonnet-4.5
-export AEGIS_LLM_API_KEY=...            # environment only, never a file
+export AEGIS_LLM_API_KEY=...            # or api_key_env = "…" in the config file
 
-# 3. Run it. Tier 2/3 actions stop and ask on the terminal.
+# 4. Run it. Tier 2/3 actions stop and ask on the terminal.
 ./target/release/aegis mission \
-  --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/ \
-  --max-steps 12 --out reports
+  --target http://127.0.0.1:8080/ --mode lab \
+  --sandbox http://127.0.0.1:8789 --max-steps 12 --out reports
+
+# Or skip the RoE file entirely:
+./target/release/aegis lab --target http://192.168.1.10:8080/
+./target/release/aegis hunt --scope "*.example.com"
 ```
 
+`--mode` decides how much the engagement allows when there is no RoE file:
+
+| Mode | Private ranges | Tier 2 | Tier 3 | Use it for |
+| --- | --- | --- | --- | --- |
+| `strict` | refused | human | refused | a first run, or a fragile target |
+| `pentest` | refused | auto | human | an ordinary engagement |
+| `lab` | allowed | auto | human | a machine you own |
+
+`lab` refuses a public IP literal: it is for an address on your own network, not
+a way to scan the internet. For a public domain, use `hunt --scope`.
+
 ```console
-$ ./target/release/aegis mission --roe examples/roe.lab.yaml \
-    --target http://127.0.0.1:8080/ --yes --out reports
-mission   : LAB-LOCAL
-stopped   : max_steps
-actions   : 2
-refusals  : 0
+$ ./target/release/aegis mission --target http://127.0.0.1:8080/ --mode lab \
+    --sandbox http://127.0.0.1:8789 --yes --out reports
+aegis mission — engagement "LAB-127-0-0-1"
+  target  : http://127.0.0.1:8080/
+  scope   : cidrs: 127.0.0.1/32; ports: 8080; methods: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS
+  sandbox : http://127.0.0.1:8789
+mission   : LAB-127-0-0-1
+stopped   : finished
+actions   : 4
+refusals  : 1
 findings  : 2
 hosts     : 1
-report    : reports/LAB-LOCAL.md
-machine   : reports/LAB-LOCAL.json
+report    : reports/LAB-127-0-0-1.md
+machine   : reports/LAB-127-0-0-1.json
 ```
 
 The offline demo needs no token and no internet access: a fake target, the real
@@ -243,12 +280,12 @@ surfaces share the same event stream, and neither of them can grant anything the
 guard would refuse:
 
 ```bash
-# Terminal chat: type to steer the planner, /summary /findings /approve /deny ...
-aegis mission chat --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/
+# Terminal chat: type to steer the agent, /summary /findings /approve /deny ...
+aegis mission chat --target http://127.0.0.1:8080/ --mode lab
 
-# Local web console: live transcript, approval bar, findings, guard and audit
-aegis ui --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/ \
-  --listen 127.0.0.1:8788 --audit-log audit.jsonl
+# Local web console: live transcript, tool calls, approval bar, findings, audit
+aegis lab --target http://127.0.0.1:8080/
+aegis hunt --scope "*.example.com"          # bug-bounty scope, no RoE file
 ```
 
 The console binds loopback, serves its page from the binary (no CDN, no

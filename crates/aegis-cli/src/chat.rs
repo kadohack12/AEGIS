@@ -18,9 +18,12 @@ use crate::session::{Session, SessionConfig};
 pub fn run(args: &MissionArgs) -> Result<ExitCode> {
     let config = SessionConfig {
         roe: args.roe.clone(),
-        target: Some(args.target.clone()),
-        audit_log: "aegis-audit.jsonl".to_owned(),
-        audit_key: None,
+        scope: args.scope.clone(),
+        mode: crate::mission::effective_mode(args.engagement_mode, args.lab),
+        target: args.target.clone(),
+        sandbox: args.sandbox.clone(),
+        audit_log: args.audit_log.clone(),
+        audit_key: args.audit_key.clone(),
         engagement: args.engagement.clone(),
         max_steps: args.max_steps,
         approval_timeout: args.approval_timeout,
@@ -33,11 +36,9 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
     println!("aegis mission chat — engagement \"{}\"", session.engagement);
     println!("  target  : {}", session.target);
     println!("  scope   : {}", session.scope_summary);
-    println!(
-        "  proxy   : {} (in-process, every request goes through it)",
-        session.proxy_addr
-    );
-    println!("  audit   : aegis-audit.jsonl");
+    println!("  proxy   : {}", session.proxy_description());
+    println!("  sandbox : {}", session.sandbox().describe());
+    println!("  audit   : {}", args.audit_log);
     println!();
     println!("Type to steer the planner. Commands: /summary /findings /scope /pause");
     println!("/resume /approve /deny /abort /help. Ctrl-D ends the session.");
@@ -195,6 +196,38 @@ fn print_event(event: &MissionEvent) {
         }
         MissionEvent::Chat { from, text } => {
             println!("  {from}: {text}");
+        }
+        MissionEvent::Thinking { label } => {
+            print!("  thinking ({label})...\r");
+            let _ = std::io::stdout().flush();
+        }
+        MissionEvent::ToolCall {
+            name,
+            summary,
+            rationale,
+        } => {
+            println!("  tool   : {name} {summary}");
+            if !rationale.is_empty() {
+                println!("           {rationale}");
+            }
+        }
+        MissionEvent::ToolResult {
+            name,
+            ok,
+            summary,
+            exit_code,
+            duration_ms,
+        } => {
+            let code = exit_code
+                .map(|code| format!(" exit {code}"))
+                .unwrap_or_default();
+            println!(
+                "  result : {name} {}{code} ({duration_ms} ms) {summary}",
+                if *ok { "ok" } else { "failed" }
+            );
+        }
+        MissionEvent::TargetError { target, error, .. } => {
+            println!("  target : {target} — {error} (observation, not a stop)");
         }
         MissionEvent::Stopped {
             reason,

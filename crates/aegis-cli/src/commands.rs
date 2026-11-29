@@ -543,7 +543,7 @@ fn spawn_proxy(proxy: &Arc<Proxy>, address: &str, socks5: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn doctor() -> Result<ExitCode> {
+pub fn doctor(loaded: &crate::config::Loaded) -> Result<ExitCode> {
     println!(
         "aegis {} - diagnostics",
         option_env!("CARGO_PKG_VERSION").unwrap_or("0.1.0")
@@ -561,6 +561,34 @@ pub fn doctor() -> Result<ExitCode> {
     match docker {
         Some(version) => println!("  docker    : {version}"),
         None => println!("  docker    : not found (CLI mode only)"),
+    }
+
+    println!("  config    : {}", loaded.describe());
+    let missing = crate::config::missing_llm_variables();
+    if missing.is_empty() {
+        let provider = std::env::var("AEGIS_LLM_PROVIDER").unwrap_or_default();
+        let model = std::env::var("AEGIS_LLM_MODEL").unwrap_or_default();
+        let source = if loaded
+            .applied
+            .iter()
+            .any(|name| name == "AEGIS_LLM_PROVIDER")
+        {
+            "from the config file"
+        } else {
+            "from the environment"
+        };
+        println!("  model     : {provider} / {model} ({source})");
+    } else {
+        println!(
+            "  model     : missing {} (see docs/quickstart.md)",
+            missing.join(", ")
+        );
+    }
+    match std::env::var("AEGIS_SANDBOX_URL") {
+        Ok(url) => println!("  sandbox   : {url}"),
+        Err(_) => println!(
+            "  sandbox   : not configured (worker_shell disabled; run `aegis worker serve`)"
+        ),
     }
 
     let example = Path::new("examples/roe.example.yaml");

@@ -11,6 +11,7 @@ guard reads the Rules of Engagement, never the conversation.
 ## Terminal chat
 
 ```bash
+aegis mission chat --target http://127.0.0.1:8080/ --mode lab
 aegis mission chat --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/
 ```
 
@@ -18,13 +19,20 @@ The mission starts immediately. Each proposal, each guard decision and each
 worker result is printed as it happens, interleaved with what you type:
 
 ```console
-  agent: LAB-LOCAL on http://127.0.0.1:8080/ — role recon, 0 action(s), ...
-  HITL · tier 2 needs a human: http-request http://127.0.0.1:8080/admin
+  agent: LAB-LOCAL on http://127.0.0.1:8080/ — probing the target you gave me
+  agent: thinking… (step 2)
+  agent: tool worker_shell ["curl", "-sS", "-i", "http://127.0.0.1:8080/admin/"] — look for an admin panel
+  HITL · tier 2 needs a human: worker_shell curl -sS -i http://127.0.0.1:8080/admin/
   agent: /approve to run it, /deny to refuse (30s, then a refusal)
 > focus on the login form
   operator: focus on the login form
   agent: guidance noted, it applies at the next step: focus on the login form
+  agent: tool result worker_shell → HTTP/1.1 200 OK, 1 204 bytes, 0.08s
 ```
+
+A tool call is shown before it is judged, and its result — or the reason it was
+refused — is shown after. A refusal is not an error: the model receives it as
+the tool's result and is expected to try something else.
 
 A plain line becomes guidance for the planner at the next step. It is flattened
 to one line and capped at 200 characters, so it cannot pose as a new section of
@@ -47,6 +55,13 @@ work even while the mission thread is blocked on an approval.
 ## Web console
 
 ```bash
+# No RoE file: `lab` synthesises one for a target on your own network.
+aegis lab --target http://127.0.0.1:8080/
+
+# A bug-bounty scope, no private ranges.
+aegis hunt --scope "*.example.com"
+
+# Explicit engagement.
 aegis ui --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/ \
   --listen 127.0.0.1:8788 --audit-log audit.jsonl --token "$(openssl rand -hex 32)"
 ```
@@ -61,14 +76,22 @@ aegis ui — engagement "LAB-LOCAL"
 ```
 
 Opening the printed URL exchanges the token for an `HttpOnly` cookie and
-redirects to `/`. Without `--token`, one is generated and printed.
+redirects to `/`. Without `--token`, one is generated and printed. If the
+requested port is busy the console takes the next free one and says so:
+
+```console
+$ aegis lab --target http://127.0.0.1:8080/
+port 8788 is busy, using 127.0.0.1:8789 instead
+```
 
 The page has four zones, all fed by one `text/event-stream` connection:
 
-- **Planner** — the live transcript: proposals with their rationale, guard
-  decisions with the reasons, worker results, sanitizer notes, HITL events and
-  the chat. Text from the operator is right-aligned and labelled; everything the
-  agent does is left-aligned with a stage label.
+- **Planner** — the live transcript: what the agent is thinking (a single
+  animated line, replaced at the next event), the tool calls it requests with
+  their rationale, the guard's decision with its reasons, the tool's result or
+  refusal, sanitizer notes, target errors, HITL events and the chat. Text from
+  the operator is right-aligned and labelled; everything the agent does is
+  left-aligned with a stage label.
 - **Approval bar** — appears only when a Tier 2/3 action waits for a human, with
   the tier, the agent, the action and the guard's reasons. Approve and deny are
   the only buttons that can release it. Silence is a refusal: the request times

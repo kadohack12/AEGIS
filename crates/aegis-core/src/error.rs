@@ -122,6 +122,9 @@ pub enum CoreError {
 
     #[error(transparent)]
     InvalidTarget(#[from] TargetError),
+
+    #[error("cannot synthesise an engagement: {0}")]
+    Synthesis(String),
 }
 
 pub type Result<T> = std::result::Result<T, CoreError>;

@@ -1,6 +1,7 @@
 use aegis_core::{Action, ActionKind, Approval, Constraints, Intensity, RoE, Tier};
 
 use crate::scope::{CompiledScope, ScopeError, ScopeVerdict};
+use aegis_core::shell::ShellCommand;
 
 /// What the guard decided for one action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,6 +156,77 @@ impl PolicyEngine {
         }
     }
 
+    /// Judges a shell command that is about to run in a worker.
+    ///
+    /// Every target the command mentions is checked against the same compiled
+    /// scope as a planned action, with the same port and method rules. The
+    /// decision is the worst of them, and the tier is at least the floor of the
+    /// command class, so a fuzzer can never pass as passive recon.
+    #[must_use]
+    pub fn assess_command(&self, command: &ShellCommand) -> Assessment {
+        let actions = command.actions();
+        let mut reasons = Vec::with_capacity(4);
+        let mut denied: Option<ScopeVerdict> = None;
+        let mut tier = command.tier_floor();
+        let mut scope_verdict = ScopeVerdict::InScope;
+
+        if actions.is_empty() {
+            reasons.push(format!(
+                "{} command: no network target, local text tooling",
+                command.class.as_str()
+            ));
+        } else {
+            for action in &actions {
+                let verdict = self.scope.check(action);
+                if !verdict.is_allowed() && denied.is_none() {
+                    denied = Some(verdict);
+                    scope_verdict = verdict;
+                }
+                tier = tier.max(classify(action));
+            }
+            reasons.push(format!(
+                "{} target(s) checked against the scope",
+                actions.len()
+            ));
+        }
+
+        let approval = self.approvals[tier.as_u8() as usize];
+        let decision = if denied.is_some() {
+            Decision::Deny
+        } else {
+            match approval {
+                Approval::Auto => Decision::Allow,
+                Approval::Human => Decision::RequireApproval,
+                Approval::Forbidden => Decision::Deny,
+            }
+        };
+
+        reasons.insert(0, format!("tier {} - {}", tier.as_u8(), tier.description()));
+        if let Some(verdict) = denied {
+            reasons.push(format!("out of scope: {}", verdict.explain()));
+        } else if !actions.is_empty() {
+            reasons.push("every target in scope".to_owned());
+        }
+        match approval {
+            Approval::Auto if denied.is_none() => {
+                reasons.push("tier allowed automatically".to_owned())
+            }
+            Approval::Human if denied.is_none() => {
+                reasons.push("tier requires human approval".to_owned())
+            }
+            Approval::Forbidden => reasons.push("tier forbidden by the RoE".to_owned()),
+            _ => {}
+        }
+
+        Assessment {
+            tier,
+            approval,
+            scope: scope_verdict,
+            decision,
+            reasons,
+        }
+    }
+
     #[must_use]
     pub fn scope(&self) -> &CompiledScope {
         &self.scope
@@ -211,6 +283,67 @@ scope:
 
     fn action(kind: ActionKind, target: &str) -> Action {
         Action::new(kind, Target::parse(target).expect("valid test target"))
+    }
+
+    fn command(parts: &[&str]) -> aegis_core::shell::ShellCommand {
+        let argv: Vec<String> = parts.iter().map(|part| (*part).to_owned()).collect();
+        aegis_core::shell::analyse_command(&argv).expect("analysable command")
+    }
+
+    #[test]
+    fn a_shell_command_is_judged_by_the_same_scope_as_an_action() {
+        // In scope, GET, tier 1: allowed without a human.
+        let fetch = engine().assess_command(&command(&["curl", "https://example.com/login"]));
+        assert_eq!(fetch.tier, Tier::T1);
+        assert_eq!(fetch.decision, Decision::Allow);
+
+        // Out of scope: refused, and the reason names the asset.
+        let outside = engine().assess_command(&command(&["curl", "https://evil.test/"]));
+        assert_eq!(outside.decision, Decision::Deny);
+        assert!(outside
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("out of scope")));
+
+        // Port not in the RoE: refused even though the host is in scope.
+        let port = engine().assess_command(&command(&["curl", "https://example.com:8443/"]));
+        assert_eq!(port.decision, Decision::Deny);
+
+        // Method not authorised by the RoE (PUT is absent): refused.
+        let verb =
+            engine().assess_command(&command(&["curl", "-X", "PUT", "https://example.com/"]));
+        assert_eq!(verb.decision, Decision::Deny);
+    }
+
+    #[test]
+    fn a_fuzzer_can_never_pass_as_passive_recon() {
+        let fuzz = engine().assess_command(&command(&["ffuf", "-u", "https://example.com/FUZZ"]));
+        assert_eq!(fuzz.tier, Tier::T2);
+        assert_eq!(fuzz.decision, Decision::RequireApproval);
+        assert!(fuzz.reasons.iter().any(|reason| reason.contains("human")));
+    }
+
+    #[test]
+    fn a_local_text_tool_skips_the_scope_but_not_the_tier_policy() {
+        let local = engine().assess_command(&command(&["jq", ".items", "/workspace/out.json"]));
+        assert_eq!(local.tier, Tier::T1);
+        assert_eq!(local.decision, Decision::Allow);
+        assert!(local
+            .reasons
+            .iter()
+            .any(|reason| reason.contains("no network target")));
+    }
+
+    #[test]
+    fn one_bad_target_condemns_the_whole_command() {
+        let mixed = engine().assess_command(&command(&[
+            "nuclei",
+            "-u",
+            "https://example.com",
+            "-u",
+            "https://evil.test",
+        ]));
+        assert_eq!(mixed.decision, Decision::Deny);
     }
 
     #[test]

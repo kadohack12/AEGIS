@@ -13,14 +13,11 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 bin="$root/target/debug/aegis"
 out=$(mktemp -d)
 target_port=${TARGET_PORT:-8080}
-proxy_port=${PROXY_PORT:-18888}
 
 cleanup() {
     local status=$?
-    [[ -n "${guard_pid:-}" ]] && kill "$guard_pid" 2>/dev/null || true
     [[ -n "${target_pid:-}" ]] && kill "$target_pid" 2>/dev/null || true
     if [[ $status -ne 0 ]]; then
-        echo "--- guard log ---"; cat "$out/guard.log" || true
         echo "--- target log ---"; cat "$out/target.log" || true
         [[ -f "$out/reports/LAB-LOCAL.md" ]] && cat "$out/reports/LAB-LOCAL.md"
     fi
@@ -37,38 +34,29 @@ target_pid=$!
 audit_pub=$(sed -n 's/^public key : //p' "$out/keygen.log")
 [[ ${#audit_pub} -eq 64 ]] || { echo "keygen did not print a public key"; exit 1; }
 
-"$bin" guard serve \
-    --roe "$root/examples/roe.lab.yaml" \
-    --listen "127.0.0.1:0" \
-    --proxy-listen "127.0.0.1:$proxy_port" \
-    --socks5-listen none \
-    --audit-log "$out/audit.jsonl" \
-    --audit-key "$out/audit.key" > "$out/guard.log" 2>&1 &
-guard_pid=$!
-
-# Wait for the target to answer and for the proxy to accept connections; a
-# mission started too early would fail with 502 and teach nothing.
-ready() {
-    curl -fsS -o /dev/null "http://127.0.0.1:$target_port/" 2>/dev/null &&
-        python3 -c "import socket,sys; s=socket.socket(); sys.exit(0 if s.connect_ex(('127.0.0.1',$proxy_port))==0 else 1)" 2>/dev/null
-}
+# Wait for the target to answer; a mission started too early would fail with
+# 502 and teach nothing. The proxy itself is started by the mission, in-process,
+# so there is no port to wait for.
 for _ in $(seq 1 100); do
-    if ready; then
-        break
-    fi
+    curl -fsS -o /dev/null "http://127.0.0.1:$target_port/" 2>/dev/null && break
     sleep 0.2
 done
-ready || { echo "target or proxy never became ready"; exit 1; }
+curl -fsS -o /dev/null "http://127.0.0.1:$target_port/" 2>/dev/null \
+    || { echo "target never became ready"; exit 1; }
 
-AEGIS_EGRESS_PROXY="127.0.0.1:$proxy_port" \
+# The agent is conversational: the script below asks for tools, and the guard
+# judges each request. The first probe of the target is not scripted — the
+# session sends it before the model is asked anything.
 AEGIS_LLM_PROVIDER=mock \
 AEGIS_LLM_MOCK_SCRIPT="@$root/scripts/mock-mission.json" \
 "$bin" mission \
     --roe "$root/examples/roe.lab.yaml" \
     --target "http://127.0.0.1:$target_port/" \
-    --max-steps 2 \
+    --max-steps 4 \
     --yes \
-    --out "$out/reports"
+    --audit-log "$out/audit.jsonl" \
+    --audit-key "$out/audit.key" \
+    --out "$out/reports" 2>&1 | tee "$out/mission.log"
 
 report="$out/reports/LAB-LOCAL.md"
 [[ -f "$report" ]] || { echo "missing $report"; exit 1; }
@@ -92,7 +80,7 @@ PY
 say() { echo "== $* =="; }
 say "signed audit trail"
 
-grep -q "audit trail signed with ed25519 key $audit_pub" "$out/guard.log" \
+grep -q "audit trail signed with ed25519 key $audit_pub" "$out/mission.log" \
     || { echo "the guard did not report a signed trail"; exit 1; }
 
 "$bin" audit verify --log "$out/audit.jsonl" --pubkey "$audit_pub" --require-signature \

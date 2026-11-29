@@ -22,18 +22,34 @@ use crate::evidence::{AuditCorrelation, EvidenceBundle, Finding};
 use crate::graph::TargetGraph;
 use crate::hitl::{ApprovalRequest, Approver, Decision};
 use crate::llm::LlmError;
+use crate::llm::ToolCall;
 use crate::memory::{ActionRecord, MemoryStore, Severity};
 use crate::planner::{
-    AgentRole, Planner, PlannerContext, PlannerError, Proposal, Step, StopReason,
+    AgentRole, Planner, PlannerContext, PlannerError, PlannerMode, Proposal, StopReason, Turn,
 };
+use crate::sandbox::{Sandbox, ShellRequest};
 use crate::sanitizer::{Sanitizer, ToolOutput};
+use crate::tools::{self, ToolRequest as ToolArgs};
 use crate::worker::{ToolRequest, WorkerError};
 
 /// The deterministic gate in front of every action.
 ///
-/// `aegis-guard` implements it; the mission only needs the answer.
+/// `aegis-guard` implements it; the mission only needs the answer. The two
+/// extra checks are what make a tool-calling agent safe: a shell command and a
+/// worker file access are judged by the same engine, in the same place.
 pub trait Gate: Send + Sync {
     fn check(&self, action: &Action) -> GateDecision;
+
+    /// Judge a shell command. Defaults to a refusal, so a front end that has
+    /// not wired `aegis-guard` cannot run commands by accident.
+    fn check_command(&self, _command: &aegis_core::shell::ShellCommand) -> GateDecision {
+        GateDecision::deny("this front end cannot vet shell commands")
+    }
+
+    /// Judge a read or write inside the worker workspace.
+    fn check_workspace(&self, _path: &str, _write: bool) -> GateDecision {
+        GateDecision::deny("this front end cannot vet worker file access")
+    }
 }
 
 /// What the gate decided, with enough detail for the audit trail.
@@ -99,8 +115,8 @@ pub enum StopSummary {
     InvalidProposals { attempts: usize },
     /// The operator aborted.
     Aborted,
-    /// Too many transport failures in a row.
-    TooManyErrors { errors: usize },
+    /// The model answered without asking for a tool: it is done.
+    Finished,
     /// The model itself failed.
     ModelError(String),
 }
@@ -113,7 +129,7 @@ impl StopSummary {
             Self::LoopBroken { .. } => "loop_broken",
             Self::InvalidProposals { .. } => "invalid_proposals",
             Self::Aborted => "aborted",
-            Self::TooManyErrors { .. } => "too_many_errors",
+            Self::Finished => "finished",
             Self::ModelError(_) => "model_error",
         }
     }
@@ -127,7 +143,6 @@ pub struct MissionConfig {
     /// Human-readable perimeter, shown to the planner.
     pub scope_summary: String,
     pub max_steps: usize,
-    pub max_transport_errors: usize,
 }
 
 impl MissionConfig {
@@ -138,7 +153,6 @@ impl MissionConfig {
             target: target.into(),
             scope_summary: String::new(),
             max_steps: 12,
-            max_transport_errors: 3,
         }
     }
 }
@@ -207,9 +221,15 @@ pub struct Mission {
     unverified: Vec<String>,
     steps: usize,
     denial_count: usize,
-    transport_errors: usize,
     control: Arc<Control>,
     guidance: Vec<String>,
+    failures: Vec<String>,
+    sandbox: Arc<dyn Sandbox>,
+    /// The first action, forced: the exact scheme and port the operator typed.
+    bootstrap: Option<Action>,
+    /// Evidence of the last successful tool run, so a finding the model reports
+    /// can be tied to a response instead of a claim.
+    last_evidence: Option<EvidenceBundle>,
 }
 
 impl std::fmt::Debug for Mission {
@@ -252,9 +272,12 @@ impl Mission {
             unverified: Vec::new(),
             steps: 0,
             denial_count: 0,
-            transport_errors: 0,
             control: Control::detached(),
             guidance: Vec::new(),
+            failures: Vec::new(),
+            sandbox: Arc::new(crate::sandbox::NoSandbox),
+            bootstrap: None,
+            last_evidence: None,
         }
     }
 
@@ -262,6 +285,24 @@ impl Mission {
     #[must_use]
     pub fn with_control(mut self, control: Arc<Control>) -> Self {
         self.control = control;
+        self
+    }
+
+    /// Attaches the worker sandbox used by `worker_shell` and the file tools.
+    #[must_use]
+    pub fn with_sandbox(mut self, sandbox: Arc<dyn Sandbox>) -> Self {
+        self.sandbox = sandbox;
+        self
+    }
+
+    /// Forces the first action to be a request on exactly this target.
+    ///
+    /// When the operator starts from `http://host:8080/`, the agent must try
+    /// that scheme and port before guessing `https:443`. It goes through the
+    /// gate like any other action, so an out-of-scope target is still refused.
+    #[must_use]
+    pub fn with_bootstrap(mut self, action: Action) -> Self {
+        self.bootstrap = Some(action);
         self
     }
 
@@ -292,6 +333,20 @@ impl Mission {
     }
 
     fn drive(&mut self) -> StopSummary {
+        // The operator's own target is tried first, exactly as typed: if they
+        // said `http://host:8080/`, the agent does not start by guessing 443.
+        if let Some(action) = self.bootstrap.take() {
+            let proposal = Proposal {
+                action,
+                rationale: "first probe: the exact target the operator supplied".to_owned(),
+                role: self.role,
+            };
+            self.steps += 1;
+            if self.act(&proposal) == Flow::Abort {
+                return StopSummary::Aborted;
+            }
+        }
+
         loop {
             // The only place operator input is read. Nothing typed here can
             // reach the guard's decision: it lands in the planner prompt.
@@ -305,37 +360,63 @@ impl Mission {
             if self.steps >= self.config.max_steps {
                 return StopSummary::MaxSteps;
             }
-            let role = next_role(self.role, &self.graph, &self.findings);
-            if role != self.role {
-                let previous = self.role;
-                self.role = role;
-                self.planner.reset_loop_detector();
-                self.control.publish(MissionEvent::Role {
-                    role: role.as_str().to_owned(),
-                    previous: previous.as_str().to_owned(),
-                });
+            // The conversational agent keeps one role: the operator decides
+            // what to look at, not a hand-off table.
+            if self.planner.mode() == PlannerMode::Json {
+                let role = next_role(self.role, &self.graph, &self.findings);
+                if role != self.role {
+                    let previous = self.role;
+                    self.role = role;
+                    self.planner.reset_loop_detector();
+                    self.control.publish(MissionEvent::Role {
+                        role: role.as_str().to_owned(),
+                        previous: previous.as_str().to_owned(),
+                    });
+                }
             }
             let context = self.context();
-            let step = match self.planner.next(&context) {
-                Ok(step) => step,
+            self.control.publish(MissionEvent::Thinking {
+                label: self.role.as_str().to_owned(),
+            });
+            let turn = match self.planner.next_turn(&context) {
+                Ok(turn) => turn,
                 Err(error) => return StopSummary::ModelError(describe_planner_error(&error)),
             };
-            match step {
-                Step::Act(proposal) => {
+            match turn {
+                Turn::Action(proposal) => {
                     self.steps += 1;
                     if self.act(&proposal) == Flow::Abort {
                         return StopSummary::Aborted;
                     }
-                    if self.transport_errors > self.config.max_transport_errors {
-                        return StopSummary::TooManyErrors {
-                            errors: self.transport_errors,
-                        };
+                }
+                Turn::Tools { say, calls } => {
+                    if !say.is_empty() {
+                        self.control.publish(MissionEvent::Chat {
+                            from: "agent".to_owned(),
+                            text: say,
+                        });
+                    }
+                    for call in calls {
+                        self.steps += 1;
+                        if self.act_tool(&call) == Flow::Abort {
+                            return StopSummary::Aborted;
+                        }
+                        if self.steps >= self.config.max_steps {
+                            return StopSummary::MaxSteps;
+                        }
                     }
                 }
-                Step::Stop(StopReason::LoopBroken { repeats }) => {
+                Turn::Say(text) => {
+                    self.control.publish(MissionEvent::Chat {
+                        from: "agent".to_owned(),
+                        text,
+                    });
+                    return StopSummary::Finished;
+                }
+                Turn::Stop(StopReason::LoopBroken { repeats }) => {
                     return StopSummary::LoopBroken { repeats };
                 }
-                Step::Stop(StopReason::InvalidProposals { attempts }) => {
+                Turn::Stop(StopReason::InvalidProposals { attempts }) => {
                     return StopSummary::InvalidProposals { attempts };
                 }
             }
@@ -350,6 +431,7 @@ impl Mission {
             observations: self.observations.clone(),
             denials: self.denials.clone(),
             guidance: self.guidance.clone(),
+            failures: self.failures.clone(),
         }
     }
 
@@ -367,9 +449,12 @@ impl Mission {
         }
     }
 
-    /// Execute one allowed action. Only the operator can abort from here;
-    /// transport failures are counted and judged by the caller.
-    fn act(&mut self, proposal: &Proposal) -> Flow {
+    /// Execute one allowed action.
+    ///
+    /// Returns the flow, plus the text a tool-calling model should read back:
+    /// the observation summary, or the reason it did not run. `None` means
+    /// "nothing to say", which only happens on an abort.
+    fn act_with_feedback(&mut self, proposal: &Proposal) -> (Flow, Option<String>) {
         let action = &proposal.action;
         self.control.publish(MissionEvent::Proposal {
             role: self.role.as_str().to_owned(),
@@ -397,12 +482,16 @@ impl Mission {
         });
 
         if !decision.allow {
-            self.note_denial(format!(
+            let refusal = format!(
                 "{} refused: {}",
                 action.signature(),
                 decision.reasons.join("; ")
-            ));
-            return Flow::Continue;
+            );
+            self.note_denial(refusal.clone());
+            return (
+                Flow::Continue,
+                Some(format!("REFUSED by the guard: {refusal}")),
+            );
         }
 
         if decision.requires_human {
@@ -422,9 +511,12 @@ impl Mission {
                 Decision::Approve => {}
                 Decision::Reject => {
                     self.note_denial(format!("{} refused by the operator", action.signature()));
-                    return Flow::Continue;
+                    return (
+                        Flow::Continue,
+                        Some("REFUSED by the operator: pick another approach".to_owned()),
+                    );
                 }
-                Decision::Abort => return Flow::Abort,
+                Decision::Abort => return (Flow::Abort, None),
             }
         }
 
@@ -432,15 +524,25 @@ impl Mission {
             engagement: self.config.engagement.clone(),
             action: action.clone(),
         }) {
-            Ok(output) => {
-                self.transport_errors = 0;
-                output
-            }
+            Ok(output) => output,
             Err(error) => {
-                self.transport_errors += 1;
-                self.unverified
-                    .push(format!("{} failed: {error}", action.signature()));
-                return Flow::Continue;
+                // A closed port, a timeout or a TLS error is what a real target
+                // looks like: it is recorded, handed back to the model, and the
+                // run continues.
+                let message = describe_transport_error(&error);
+                self.note_failure(format!("{} failed: {message}", action.signature()));
+                self.control.publish(MissionEvent::TargetError {
+                    action: action.kind.as_str().to_owned(),
+                    target: action.target.to_string(),
+                    error: message.clone(),
+                });
+                return (
+                    Flow::Continue,
+                    Some(format!(
+                        "TARGET ERROR (not a refusal, not fatal): {message}. \
+                         Try another scheme or port, or another path."
+                    )),
+                );
             }
         };
 
@@ -488,9 +590,418 @@ impl Mission {
             for anomaly in &observation.anomalies {
                 self.record_finding(action, anomaly, &observation, &bundle);
             }
+            self.last_evidence = Some(bundle);
         }
 
+        let feedback = format!(
+            "HTTP {} - {}\n\n{}",
+            output.status.unwrap_or(0),
+            observation.summary,
+            defanged_excerpt(&output.body)
+        );
+        (Flow::Continue, Some(feedback))
+    }
+
+    fn act(&mut self, proposal: &Proposal) -> Flow {
+        self.act_with_feedback(proposal).0
+    }
+
+    /// Runs one tool call requested by the conversational agent.
+    ///
+    /// Every path goes through the gate: `http_request` reuses the whole action
+    /// pipeline, `worker_shell` is analysed then judged by
+    /// [`Gate::check_command`], file access by [`Gate::check_workspace`].
+    fn act_tool(&mut self, call: &ToolCall) -> Flow {
+        let arguments = match call.arguments_json() {
+            Ok(value) => value,
+            Err(error) => {
+                self.feedback(call, format!("invalid arguments: {error}"));
+                return Flow::Continue;
+            }
+        };
+        let parsed = match tools::parse_call(&call.name, &arguments) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                self.feedback(call, format!("cannot use this call: {error}"));
+                return Flow::Continue;
+            }
+        };
+        match parsed {
+            ToolArgs::Http { action, rationale } => {
+                self.control.publish(MissionEvent::ToolCall {
+                    name: call.name.clone(),
+                    summary: action.signature(),
+                    rationale,
+                });
+                let proposal = Proposal {
+                    action,
+                    rationale: "tool: http_request".to_owned(),
+                    role: self.role,
+                };
+                let (flow, feedback) = self.act_with_feedback(&proposal);
+                if let Some(text) = feedback {
+                    self.feedback(call, text);
+                }
+                flow
+            }
+            ToolArgs::Shell { request, rationale } => self.run_shell(call, request, rationale),
+            ToolArgs::Write { path, content } => {
+                self.run_write(call, &path, &content);
+                Flow::Continue
+            }
+            ToolArgs::Read { path } => {
+                self.run_read(call, &path);
+                Flow::Continue
+            }
+            ToolArgs::Finding {
+                title,
+                severity,
+                evidence,
+                target,
+            } => {
+                self.record_agent_finding(call, &title, &severity, &evidence, &target);
+                Flow::Continue
+            }
+        }
+    }
+
+    fn run_shell(&mut self, call: &ToolCall, request: ShellRequest, rationale: String) -> Flow {
+        let command = match aegis_core::shell::analyse_command(&request.argv) {
+            Ok(command) => command,
+            Err(error) => {
+                let text = format!("COMMAND REFUSED before execution: {error}");
+                self.control.publish(MissionEvent::ToolCall {
+                    name: call.name.clone(),
+                    summary: request.argv.join(" "),
+                    rationale,
+                });
+                self.publish_tool_result(call, false, &text, None, 0);
+                self.note_denial(text.clone());
+                self.feedback(call, text);
+                return Flow::Continue;
+            }
+        };
+        self.control.publish(MissionEvent::ToolCall {
+            name: call.name.clone(),
+            summary: command.summary(),
+            rationale,
+        });
+
+        let decision = self.gate.check_command(&command);
+        self.control.publish(MissionEvent::Guard {
+            action: "worker-shell".to_owned(),
+            target: command.summary(),
+            verdict: decision.verdict.clone(),
+            tier: decision.tier,
+            code: decision.scope_code.clone(),
+            reasons: decision.reasons.clone(),
+        });
+        let _ = self.memory.save_action(&ActionRecord {
+            engagement: self.config.engagement.clone(),
+            agent: self.role.as_str().to_owned(),
+            kind: format!("worker-shell:{}", command.class.as_str()),
+            target: command.summary(),
+            tier: decision.tier,
+            verdict: decision.verdict.clone(),
+            scope_code: decision.scope_code.clone(),
+        });
+
+        if !decision.allow {
+            let text = format!(
+                "REFUSED by the guard: {}",
+                if decision.reasons.is_empty() {
+                    "out of scope".to_owned()
+                } else {
+                    decision.reasons.join("; ")
+                }
+            );
+            self.note_denial(format!("{} - {text}", command.summary()));
+            self.publish_tool_result(call, false, &text, None, 0);
+            self.feedback(call, text);
+            return Flow::Continue;
+        }
+        if decision.requires_human {
+            let request = ApprovalRequest {
+                engagement: self.config.engagement.clone(),
+                agent: self.role.as_str().to_owned(),
+                action: format!("worker-shell:{}", command.class.as_str()),
+                target: command.summary(),
+                tier: decision.tier,
+                reasons: decision.reasons.clone(),
+            };
+            match self.approver.ask(&request) {
+                Decision::Approve => {}
+                Decision::Reject => {
+                    let text = "REFUSED by the operator".to_owned();
+                    self.note_denial(format!("{} - {text}", command.summary()));
+                    self.publish_tool_result(call, false, &text, None, 0);
+                    self.feedback(call, text);
+                    return Flow::Continue;
+                }
+                Decision::Abort => return Flow::Abort,
+            }
+        }
+
+        let started = std::time::Instant::now();
+        let result = match self.sandbox.run(&request) {
+            Ok(result) => result,
+            Err(error) => {
+                let text = format!("WORKER UNAVAILABLE: {error}");
+                let elapsed = started.elapsed().as_millis() as u64;
+                self.publish_tool_result(call, false, &text, None, elapsed);
+                self.note_failure(format!("{} - {text}", command.summary()));
+                self.feedback(call, text);
+                return Flow::Continue;
+            }
+        };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let body = result.combined();
+        let output = ToolOutput::new("worker_shell", command.summary(), body)
+            .with_status(u16::try_from(result.exit_code).unwrap_or(1))
+            .with_truncated(result.truncated);
+
+        let observation = self.sanitizer.sanitize(&output);
+        self.graph.merge(&observation);
+        self.control.publish(MissionEvent::Sanitized {
+            observations: observation.endpoints.len() + observation.hosts.len(),
+            anomalies: observation.anomalies.len(),
+            neutralised: observation.injection_markers,
+            note: observation.summary.clone(),
+        });
+        self.control.publish(MissionEvent::Graph {
+            hosts: self.graph.host_count(),
+            services: self.graph.service_count(),
+            endpoints: self.graph.endpoint_count(),
+            summary: self.graph.summary(),
+            assets: self.graph.view(),
+        });
+        self.observations.push(observation_summary(&observation));
+        if self.observations.len() > 5 {
+            self.observations.remove(0);
+        }
+
+        if !observation.anomalies.is_empty() {
+            if let Some(action) = command.actions().into_iter().next() {
+                let bundle = EvidenceBundle::build(
+                    &action,
+                    &output,
+                    &observation,
+                    AuditCorrelation {
+                        action: command.summary(),
+                        verdict: decision.verdict.clone(),
+                        scope_code: decision.scope_code.clone(),
+                        audit_seq: decision.audit_seq,
+                    },
+                    self.sanitizer.mode(),
+                );
+                for anomaly in &observation.anomalies {
+                    self.record_finding(&action, anomaly, &observation, &bundle);
+                }
+                self.last_evidence = Some(bundle);
+            }
+        }
+
+        let ok = result.exit_code == 0;
+        let summary = format!("exit {} - {}", result.exit_code, observation.summary);
+        self.publish_tool_result(call, ok, &summary, Some(result.exit_code), duration_ms);
+        if !ok {
+            self.observations
+                .push(format!("{} exited {}", command.summary(), result.exit_code));
+        }
+        self.feedback(
+            call,
+            format!(
+                "exit {} ({} ms) - {}\n\n{}",
+                result.exit_code,
+                duration_ms,
+                observation.summary,
+                defanged_excerpt(&output.body)
+            ),
+        );
         Flow::Continue
+    }
+
+    fn run_write(&mut self, call: &ToolCall, path: &str, content: &str) {
+        let decision = self.gate.check_workspace(path, true);
+        self.control.publish(MissionEvent::ToolCall {
+            name: call.name.clone(),
+            summary: format!("{path} ({} bytes)", content.len()),
+            rationale: String::new(),
+        });
+        if !decision.allow {
+            let text = format!("REFUSED: {}", decision.reasons.join("; "));
+            self.note_denial(text.clone());
+            self.publish_tool_result(call, false, &text, None, 0);
+            self.feedback(call, text);
+            return;
+        }
+        match self.sandbox.write_file(path, content) {
+            Ok(()) => {
+                let text = format!("wrote {} bytes to {path}", content.len());
+                self.publish_tool_result(call, true, &text, None, 0);
+                self.feedback(call, text);
+            }
+            Err(error) => {
+                let text = format!("WORKER UNAVAILABLE: {error}");
+                self.publish_tool_result(call, false, &text, None, 0);
+                self.feedback(call, text);
+            }
+        }
+    }
+
+    fn run_read(&mut self, call: &ToolCall, path: &str) {
+        let decision = self.gate.check_workspace(path, false);
+        self.control.publish(MissionEvent::ToolCall {
+            name: call.name.clone(),
+            summary: path.to_owned(),
+            rationale: String::new(),
+        });
+        if !decision.allow {
+            let text = format!("REFUSED: {}", decision.reasons.join("; "));
+            self.note_denial(text.clone());
+            self.publish_tool_result(call, false, &text, None, 0);
+            self.feedback(call, text);
+            return;
+        }
+        match self.sandbox.read_file(path) {
+            Ok(content) => {
+                self.publish_tool_result(
+                    call,
+                    true,
+                    &format!("{path} ({} bytes)", content.len()),
+                    None,
+                    0,
+                );
+                self.feedback(call, defanged_excerpt(&content));
+            }
+            Err(error) => {
+                let text = format!("WORKER UNAVAILABLE: {error}");
+                self.publish_tool_result(call, false, &text, None, 0);
+                self.feedback(call, text);
+            }
+        }
+    }
+
+    /// A finding the model reported itself.
+    ///
+    /// Two rules keep it honest: it must attach to a response the agent really
+    /// received, and its severity is re-derived from the evidence text instead
+    /// of taken from the model.
+    fn record_agent_finding(
+        &mut self,
+        call: &ToolCall,
+        title: &str,
+        claimed: &str,
+        evidence: &str,
+        target: &str,
+    ) {
+        self.control.publish(MissionEvent::ToolCall {
+            name: call.name.clone(),
+            summary: format!("{title} on {target}"),
+            rationale: format!("claimed severity: {claimed}"),
+        });
+        let Some(bundle) = self.last_evidence.clone() else {
+            let text =
+                "REFUSED: no observation to attach. Run a tool first, then record the finding."
+                    .to_owned();
+            self.unverified.push(format!("{title}: {text}"));
+            self.publish_tool_result(call, false, &text, None, 0);
+            self.feedback(call, text);
+            return;
+        };
+        if self
+            .findings
+            .iter()
+            .any(|finding| finding.title == title && finding.asset == target)
+        {
+            let text = format!("already recorded: {title} on {target}");
+            self.publish_tool_result(call, true, &text, None, 0);
+            self.feedback(call, text);
+            return;
+        }
+
+        let severity = severity_for(&format!("{title} {evidence}"));
+        let finding = Finding {
+            asset: target.to_owned(),
+            kind: "agent-reported".to_owned(),
+            severity,
+            title: title.to_owned(),
+            description: format!(
+                "Reported by the agent with severity `{claimed}`, re-derived as `{}`.\n\
+                 Evidence quoted by the agent:\n{evidence}",
+                severity.as_str()
+            ),
+            evidence: bundle,
+        };
+        match finding.to_record(&self.config.engagement) {
+            Ok(record) => {
+                let sha256 = finding.evidence.response.body_sha256.clone();
+                let replay = finding.evidence.replay_command();
+                if let Err(error) = self.memory.save_finding(&record) {
+                    let text = format!("not stored: {error}");
+                    self.unverified.push(format!("{title}: {text}"));
+                    self.publish_tool_result(call, false, &text, None, 0);
+                    self.feedback(call, text);
+                    return;
+                }
+                let id = format!("F{:02}", self.findings.len() + 1);
+                self.control.publish(MissionEvent::Finding {
+                    id: id.clone(),
+                    asset: finding.asset.clone(),
+                    severity: finding.severity.as_str().to_owned(),
+                    title: finding.title.clone(),
+                    replay: replay.clone(),
+                    sha256: sha256.clone(),
+                });
+                self.findings.push(finding);
+                let text = format!(
+                    "recorded as {id} with severity {} (your claim of {claimed} was re-derived from the evidence)",
+                    severity.as_str()
+                );
+                self.publish_tool_result(call, true, &text, None, 0);
+                self.feedback(call, text);
+            }
+            Err(error) => {
+                let text = format!("evidence failed verification: {error}");
+                self.unverified.push(format!("{title}: {text}"));
+                self.publish_tool_result(call, false, &text, None, 0);
+                self.feedback(call, text);
+            }
+        }
+    }
+
+    fn publish_tool_result(
+        &self,
+        call: &ToolCall,
+        ok: bool,
+        summary: &str,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+    ) {
+        self.control.publish(MissionEvent::ToolResult {
+            name: call.name.clone(),
+            ok,
+            summary: summary.to_owned(),
+            exit_code,
+            duration_ms,
+        });
+    }
+
+    /// Hands a tool result back to the model.
+    fn feedback(&mut self, call: &ToolCall, text: String) {
+        self.planner.observe_tool_result(&call.id, text);
+    }
+
+    fn note_failure(&mut self, note: String) {
+        self.control.publish(MissionEvent::Chat {
+            from: "system".to_owned(),
+            text: format!("target error (not fatal): {note}"),
+        });
+        self.unverified.push(format!("target error: {note}"));
+        self.failures.push(note);
+        if self.failures.len() > 8 {
+            self.failures.remove(0);
+        }
     }
 
     fn record_finding(
@@ -537,6 +1048,26 @@ impl Mission {
         if self.denials.len() > 5 {
             self.denials.remove(0);
         }
+    }
+}
+
+/// A bounded, defanged excerpt of tool output, safe to show a model.
+fn defanged_excerpt(body: &str) -> String {
+    const LIMIT: usize = 4000;
+    let cleaned = crate::sanitizer::defang::defang(body);
+    let mut text: String = cleaned.text.chars().take(LIMIT).collect();
+    if cleaned.text.chars().count() > LIMIT {
+        text.push_str("\n[excerpt cut at 4000 characters]");
+    }
+    format!("[untrusted target output, defanged]\n{text}")
+}
+
+fn describe_transport_error(error: &WorkerError) -> String {
+    match error {
+        WorkerError::Transport { .. } => {
+            "the target did not answer (closed port, timeout or TLS error)".to_owned()
+        }
+        other => other.to_string(),
     }
 }
 
@@ -588,6 +1119,8 @@ mod tests {
     use crate::hitl::ScriptedApprover;
     use crate::llm::{MockLlmClient, MockReply};
     use crate::memory::InMemoryStore;
+    use crate::sandbox::{Sandbox, SandboxError, ShellResult};
+    use aegis_core::{ActionKind, HttpMethod, Target};
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
@@ -654,7 +1187,6 @@ mod tests {
             target: "http://acme.test".to_owned(),
             scope_summary: "domain acme.test, port 80, method GET".to_owned(),
             max_steps,
-            max_transport_errors: 3,
         };
         let planner = Planner::new(Arc::new(MockLlmClient::from_script(script)));
         let executor = Arc::new(ScriptedExecutor::new(responses));
@@ -766,8 +1298,284 @@ mod tests {
         assert!(executor.calls().is_empty());
     }
 
+    /// A gate that allows everything, including shell commands and worker
+    /// files. Used to prove that the mission asks the gate, not that it works.
+    struct PermissiveGate;
+
+    impl Gate for PermissiveGate {
+        fn check(&self, _action: &Action) -> GateDecision {
+            GateDecision {
+                allow: true,
+                requires_human: false,
+                tier: 1,
+                verdict: "allow".to_owned(),
+                scope_code: "in_scope".to_owned(),
+                reasons: Vec::new(),
+                audit_seq: None,
+            }
+        }
+
+        fn check_command(&self, command: &aegis_core::shell::ShellCommand) -> GateDecision {
+            let mut decision = self.check(&command.actions()[0]);
+            decision.verdict = format!("allow:{}", command.class.as_str());
+            decision
+        }
+
+        fn check_workspace(&self, _path: &str, _write: bool) -> GateDecision {
+            self.check(&Action::new(
+                ActionKind::FileWrite,
+                Target::parse("http://acme.test/").expect("target"),
+            ))
+        }
+    }
+
+    /// A gate that refuses every shell command.
+    struct NoShellGate;
+
+    impl Gate for NoShellGate {
+        fn check(&self, action: &Action) -> GateDecision {
+            PermissiveGate.check(action)
+        }
+
+        fn check_command(&self, command: &aegis_core::shell::ShellCommand) -> GateDecision {
+            GateDecision::deny(format!("{} is out of scope", command.summary()))
+        }
+
+        fn check_workspace(&self, _path: &str, _write: bool) -> GateDecision {
+            GateDecision::deny("no file access")
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct ScriptedSandbox {
+        runs: Mutex<Vec<Vec<String>>>,
+        result: Mutex<Option<ShellResult>>,
+    }
+
+    impl ScriptedSandbox {
+        fn returning(stdout: &str, exit_code: i32) -> Self {
+            Self {
+                runs: Mutex::new(Vec::new()),
+                result: Mutex::new(Some(ShellResult {
+                    exit_code,
+                    stdout: stdout.to_owned(),
+                    stderr: String::new(),
+                    truncated: false,
+                    duration_ms: 1,
+                })),
+            }
+        }
+
+        fn runs(&self) -> Vec<Vec<String>> {
+            self.runs.lock().expect("runs").clone()
+        }
+    }
+
+    impl Sandbox for ScriptedSandbox {
+        fn run(&self, request: &ShellRequest) -> Result<ShellResult, SandboxError> {
+            self.runs.lock().expect("runs").push(request.argv.clone());
+            self.result
+                .lock()
+                .expect("result")
+                .clone()
+                .ok_or(SandboxError::NotConfigured)
+        }
+
+        fn read_file(&self, path: &str) -> Result<String, SandboxError> {
+            Ok(format!("content of {path}"))
+        }
+
+        fn write_file(&self, _path: &str, _content: &str) -> Result<(), SandboxError> {
+            Ok(())
+        }
+
+        fn describe(&self) -> String {
+            "scripted".to_owned()
+        }
+    }
+
+    fn conversational(
+        replies: Vec<MockReply>,
+        sandbox: Arc<ScriptedSandbox>,
+        gate: Arc<dyn Gate>,
+        max_steps: usize,
+    ) -> (Mission, Arc<MockLlmClient>) {
+        let client = Arc::new(MockLlmClient::from_script(replies));
+        let planner = Planner::new(Arc::clone(&client) as Arc<dyn crate::llm::LlmClient>)
+            .conversational("http://acme.test", crate::tools::specs(true));
+        let config = MissionConfig {
+            engagement: "eng".to_owned(),
+            target: "http://acme.test".to_owned(),
+            scope_summary: "domain acme.test".to_owned(),
+            max_steps,
+        };
+        let mission = Mission::new(
+            config,
+            planner,
+            Arc::new(ScriptedExecutor::new(vec![])),
+            Sanitizer::deterministic(),
+            Arc::new(InMemoryStore::new()),
+            gate,
+            Arc::new(ScriptedApprover::new([])),
+        )
+        .with_sandbox(sandbox);
+        (mission, client)
+    }
+
     #[test]
-    fn repeated_transport_failures_end_the_mission() {
+    fn the_first_action_is_the_exact_target_the_operator_gave() {
+        let (mission, _memory, executor) = mission(
+            vec![proposal("http://acme.test/next")],
+            vec![Ok(page("<html>ok</html>"))],
+            allow_all(),
+            Arc::new(ScriptedApprover::new([])),
+            3,
+        );
+        let bootstrap = Action::new(
+            ActionKind::HttpRequest,
+            Target::parse("http://192.168.100.1:8080/").expect("target"),
+        )
+        .with_method(HttpMethod::Get);
+        let mut mission = mission.with_bootstrap(bootstrap);
+        let _ = mission.run();
+        let calls = executor.calls();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[0].contains("192.168.100.1:8080"),
+            "the operator's port must be tried first, got {:?}",
+            calls[0]
+        );
+    }
+
+    #[test]
+    fn a_tool_call_runs_through_the_gate_and_the_sandbox() {
+        let call = MockReply::tools([crate::llm::ToolCall::new(
+            "c1",
+            "worker_shell",
+            r#"{"argv":["curl","-sS","http://acme.test/"]}"#,
+        )]);
+        let sandbox = Arc::new(ScriptedSandbox::returning("HTTP/1.1 200 OK", 0));
+        let (mut mission, client) = conversational(
+            vec![call, MockReply::text("done: the page is up")],
+            Arc::clone(&sandbox),
+            Arc::new(PermissiveGate),
+            6,
+        );
+        let outcome = mission.run();
+        assert_eq!(outcome.stop, StopSummary::Finished);
+        assert_eq!(sandbox.runs().len(), 1);
+        assert_eq!(sandbox.runs()[0][0], "curl");
+
+        // The model was handed the result of its own call.
+        let requests = client.requests();
+        let last = requests.last().expect("a second turn");
+        assert!(
+            last.messages
+                .iter()
+                .any(|message| message.role == crate::llm::Role::Tool
+                    && message.content.contains("exit 0")),
+            "the tool result must reach the model"
+        );
+    }
+
+    #[test]
+    fn a_refused_command_is_fed_back_instead_of_ending_the_run() {
+        let call = MockReply::tools([crate::llm::ToolCall::new(
+            "c1",
+            "worker_shell",
+            r#"{"argv":["curl","-sS","http://evil.test/"]}"#,
+        )]);
+        let sandbox = Arc::new(ScriptedSandbox::returning("", 0));
+        let (mut mission, client) = conversational(
+            vec![call, MockReply::text("understood, I will stay in scope")],
+            Arc::clone(&sandbox),
+            Arc::new(NoShellGate),
+            6,
+        );
+        let outcome = mission.run();
+        assert_eq!(outcome.stop, StopSummary::Finished);
+        assert_eq!(outcome.denials, 1);
+        assert!(sandbox.runs().is_empty(), "nothing may run when refused");
+        let requests = client.requests();
+        assert!(requests
+            .last()
+            .expect("second turn")
+            .messages
+            .iter()
+            .any(|message| message.content.contains("REFUSED by the guard")));
+    }
+
+    #[test]
+    fn a_command_the_analyser_rejects_never_reaches_the_gate() {
+        let call = MockReply::tools([crate::llm::ToolCall::new(
+            "c1",
+            "worker_shell",
+            r#"{"argv":["bash","-c","curl http://acme.test/"]}"#,
+        )]);
+        let sandbox = Arc::new(ScriptedSandbox::returning("", 0));
+        let (mut mission, _client) = conversational(
+            vec![call, MockReply::text("ok")],
+            Arc::clone(&sandbox),
+            Arc::new(PermissiveGate),
+            6,
+        );
+        let outcome = mission.run();
+        assert_eq!(outcome.stop, StopSummary::Finished);
+        assert!(sandbox.runs().is_empty());
+        assert_eq!(outcome.denials, 1);
+    }
+
+    #[test]
+    fn a_finding_without_an_observation_is_refused() {
+        let call = MockReply::tools([crate::llm::ToolCall::new(
+            "c1",
+            "record_finding",
+            r#"{"title":"SQLi","evidence":"' OR 1=1","target":"acme.test"}"#,
+        )]);
+        let sandbox = Arc::new(ScriptedSandbox::returning("", 0));
+        let (mut mission, _client) = conversational(
+            vec![call, MockReply::text("ok")],
+            sandbox,
+            Arc::new(PermissiveGate),
+            6,
+        );
+        let outcome = mission.run();
+        assert!(outcome.findings.is_empty());
+        assert!(outcome
+            .unverified
+            .iter()
+            .any(|note| note.contains("no observation to attach")));
+    }
+
+    #[test]
+    fn repeating_the_same_tool_call_trips_the_loop_detector() {
+        let call = || {
+            MockReply::tools([crate::llm::ToolCall::new(
+                "c1",
+                "worker_shell",
+                r#"{"argv":["curl","-sS","http://acme.test/"]}"#,
+            )])
+        };
+        let sandbox = Arc::new(ScriptedSandbox::returning("ok", 0));
+        let (mut mission, _client) = conversational(
+            vec![call(), call(), call(), call(), call()],
+            sandbox,
+            Arc::new(PermissiveGate),
+            20,
+        );
+        let outcome = mission.run();
+        assert!(
+            matches!(outcome.stop, StopSummary::LoopBroken { .. }),
+            "{:?}",
+            outcome.stop
+        );
+    }
+
+    #[test]
+    fn a_closed_port_is_an_observation_not_a_stop() {
+        // Four refused connections in a row used to end the mission. On a real
+        // target that is just what a closed port looks like: the run must
+        // continue and the model must be told to pivot.
         let failure = || Err(WorkerError::Transport("connection refused".to_owned()));
         let (mut mission, _memory, _executor) = mission(
             vec![
@@ -782,9 +1590,10 @@ mod tests {
             4,
         );
         let outcome = mission.run();
-        assert_eq!(outcome.stop, StopSummary::TooManyErrors { errors: 4 });
+        assert_eq!(outcome.stop, StopSummary::MaxSteps);
         assert_eq!(outcome.unverified.len(), 4);
-        assert!(outcome.unverified[0].contains("connection refused"));
+        assert!(outcome.unverified[0].contains("closed port"));
+        assert_eq!(outcome.denials, 0, "a transport error is not a denial");
     }
 
     #[test]

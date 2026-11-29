@@ -17,9 +17,10 @@ use aegis_agent::memory::{InMemoryStore, MemoryStore, PostgresStore};
 use aegis_agent::mission::{Gate, GateDecision, Mission, MissionConfig};
 use aegis_agent::planner::Planner;
 use aegis_agent::report::{render_json, render_markdown, ReportMeta};
+use aegis_agent::sandbox::{HttpSandbox, NoSandbox, Sandbox};
 use aegis_agent::sanitizer::Sanitizer;
 use aegis_agent::worker::{ProxyEndpoint, Runner, RunnerConfig};
-use aegis_core::{Action, RoE};
+use aegis_core::{Action, ActionKind, EngagementMode, HttpMethod, QuickEngagement, RoE, Target};
 use aegis_guard::audit::{AuditLog, Signer, Tap};
 use aegis_guard::{Decision as GuardDecision, PolicyEngine, Proxy, ScopeSummary};
 use anyhow::{anyhow, bail, Context, Result};
@@ -40,6 +41,12 @@ impl GuardGate {
     }
 }
 
+impl GuardGate {
+    fn next_sequence(&self) -> Option<u64> {
+        Some(self.sequence.fetch_add(1, Ordering::SeqCst) + 1)
+    }
+}
+
 impl Gate for GuardGate {
     fn check(&self, action: &Action) -> GateDecision {
         let assessment = self.engine.assess(action);
@@ -52,7 +59,49 @@ impl Gate for GuardGate {
             verdict: assessment.decision.as_str().to_owned(),
             scope_code: assessment.scope.reason_code().to_owned(),
             reasons: assessment.reasons.clone(),
-            audit_seq: Some(self.sequence.fetch_add(1, Ordering::SeqCst) + 1),
+            audit_seq: self.next_sequence(),
+        }
+    }
+
+    /// A shell command is judged by the same engine, on the same scope, with
+    /// the same tier table: the fact that it arrives as an argv vector instead
+    /// of an `Action` changes nothing.
+    fn check_command(&self, command: &aegis_core::shell::ShellCommand) -> GateDecision {
+        let assessment = self.engine.assess_command(command);
+        let allow = assessment.decision != GuardDecision::Deny;
+        GateDecision {
+            allow,
+            requires_human: assessment.decision == GuardDecision::RequireApproval
+                || assessment.tier.as_u8() >= 2,
+            tier: assessment.tier.as_u8(),
+            verdict: assessment.decision.as_str().to_owned(),
+            scope_code: assessment.scope.reason_code().to_owned(),
+            reasons: assessment.reasons.clone(),
+            audit_seq: self.next_sequence(),
+        }
+    }
+
+    /// Reading and writing inside the worker workspace is local bookkeeping: it
+    /// cannot reach the target, so it is allowed at tier 1, but never outside
+    /// `/workspace`.
+    fn check_workspace(&self, path: &str, write: bool) -> GateDecision {
+        let inside = path == "/workspace" || path.starts_with("/workspace/");
+        if !inside {
+            return GateDecision::deny(format!(
+                "{path} is outside /workspace: worker file access is confined"
+            ));
+        }
+        GateDecision {
+            allow: true,
+            requires_human: false,
+            tier: 1,
+            verdict: "allow".to_owned(),
+            scope_code: "workspace".to_owned(),
+            reasons: vec![format!(
+                "{} inside the worker workspace",
+                if write { "write" } else { "read" }
+            )],
+            audit_seq: self.next_sequence(),
         }
     }
 }
@@ -60,9 +109,16 @@ impl Gate for GuardGate {
 /// How a front end wants its session built.
 #[derive(Debug, Clone)]
 pub struct SessionConfig {
-    pub roe: PathBuf,
+    /// A signed RoE, or `None` to synthesise one from `mode`, `target`/`scope`.
+    pub roe: Option<PathBuf>,
+    /// In-scope pattern used when no RoE file is given.
+    pub scope: Option<String>,
+    /// Mode of a synthesised engagement.
+    pub mode: EngagementMode,
     /// Target, or `None` to take the first in-scope domain.
     pub target: Option<String>,
+    /// Worker sandbox URL; `None` disables the shell tools.
+    pub sandbox: Option<String>,
     /// `stderr`, `none`, or a path to append JSONL to.
     pub audit_log: String,
     pub audit_key: Option<PathBuf>,
@@ -79,8 +135,11 @@ pub struct SessionConfig {
 impl Default for SessionConfig {
     fn default() -> Self {
         Self {
-            roe: PathBuf::new(),
+            roe: None,
+            scope: None,
+            mode: EngagementMode::Strict,
             target: None,
+            sandbox: None,
             audit_log: "stderr".to_owned(),
             audit_key: None,
             engagement: None,
@@ -136,11 +195,15 @@ pub struct Session {
     pub target: String,
     pub proxy: Arc<Proxy>,
     pub proxy_addr: SocketAddr,
+    /// Set when the operator exported `AEGIS_EGRESS_PROXY`: their guard service
+    /// is then the chokepoint, and this session's proxy stays idle.
+    pub egress: Option<String>,
     pub control: Arc<Control>,
     pub operator: OperatorHandle,
     client: Arc<dyn LlmClient>,
     memory: Arc<dyn MemoryStore>,
     sanitizer: Sanitizer,
+    sandbox: Arc<dyn Sandbox>,
     max_steps: usize,
     approval_timeout: Duration,
 }
@@ -152,9 +215,32 @@ impl Session {
     /// never from the environment, so there is no path to the target that
     /// bypasses the guard.
     pub fn start(config: &SessionConfig, tap: Option<Tap>) -> Result<Self> {
-        verify_roe_signature(&config.roe, config.pubkey.as_deref())?;
-        let roe = RoE::load(&config.roe)
-            .with_context(|| format!("loading RoE {}", config.roe.display()))?;
+        let roe = match &config.roe {
+            Some(path) => {
+                verify_roe_signature(path, config.pubkey.as_deref())?;
+                RoE::load(path).with_context(|| format!("loading RoE {}", path.display()))?
+            }
+            None => {
+                if config.target.is_none() && config.scope.is_none() {
+                    bail!(
+                        "give --roe, or a --target/--scope with --mode to synthesise an engagement"
+                    );
+                }
+                eprintln!(
+                    "no RoE file: synthesising a `{}` engagement (the guard is unchanged)",
+                    config.mode
+                );
+                let mut quick = QuickEngagement {
+                    mode: config.mode,
+                    target: config.target.as_deref(),
+                    scope: config.scope.as_deref(),
+                    engagement: config.engagement.as_deref(),
+                    start: time::OffsetDateTime::now_utc(),
+                };
+                quick.start = time::OffsetDateTime::now_utc();
+                aegis_core::synthesize(&quick).context("synthesising the engagement")?
+            }
+        };
         if !roe.is_active_now() {
             bail!(
                 "the RoE is not active right now (window {} -> {})",
@@ -170,6 +256,13 @@ impl Session {
         let audit = open_audit(&config.audit_log, config.audit_key.as_deref(), tap)?;
         let proxy = Arc::new(Proxy::new(Arc::clone(&engine), Arc::new(audit)));
         let proxy_addr = spawn_proxy(&proxy, &config.proxy_listen)?;
+        // An operator who started `aegis guard serve` and exported
+        // AEGIS_EGRESS_PROXY expects that process to be the chokepoint, with
+        // its own trail. Honour it instead of silently routing around it.
+        let egress = match std::env::var("AEGIS_EGRESS_PROXY") {
+            Ok(value) if !value.trim().is_empty() => Some(value.trim().to_owned()),
+            _ => None,
+        };
 
         let target = match &config.target {
             Some(target) => target.clone(),
@@ -193,6 +286,17 @@ impl Session {
             Sanitizer::with_llm(Arc::clone(&client))
         } else {
             Sanitizer::deterministic()
+        };
+
+        let sandbox: Arc<dyn Sandbox> = match config.sandbox.as_deref() {
+            Some(url) if !url.trim().is_empty() => {
+                let token = std::env::var("AEGIS_SANDBOX_TOKEN").ok();
+                Arc::new(
+                    HttpSandbox::new(url, token, Duration::from_secs(660))
+                        .map_err(|error| anyhow!("sandbox {url}: {error}"))?,
+                )
+            }
+            _ => Arc::new(NoSandbox),
         };
 
         let (control, operator) = Control::new();
@@ -220,11 +324,13 @@ impl Session {
             target,
             proxy,
             proxy_addr,
+            egress,
             control,
             operator,
             client,
             memory,
             sanitizer,
+            sandbox,
             max_steps: config.max_steps,
             approval_timeout: Duration::from_secs(config.approval_timeout),
         })
@@ -232,32 +338,74 @@ impl Session {
 
     /// Builds a mission wired to this session: same gate, same proxy, same hub.
     pub fn mission(&self) -> Result<Mission> {
-        let runner = Runner::new(RunnerConfig::new(ProxyEndpoint::parse(
-            &self.proxy_addr.to_string(),
-        )?))
-        .context("building the restricted runner")?;
-
         let approver = Arc::new(ControlApprover::new(
             Arc::clone(&self.control),
             self.approval_timeout,
         ));
+        self.mission_with_approver(approver)
+    }
 
-        Ok(Mission::new(
+    /// Same wiring, with the caller's approver (`mission run --yes` uses one
+    /// that approves everything, after an explicit warning).
+    pub fn mission_with_approver(
+        &self,
+        approver: Arc<dyn aegis_agent::hitl::Approver>,
+    ) -> Result<Mission> {
+        let endpoint = match &self.egress {
+            Some(address) => address.clone(),
+            None => self.proxy_addr.to_string(),
+        };
+        let runner = Runner::new(RunnerConfig::new(ProxyEndpoint::parse(&endpoint)?))
+            .context("building the restricted runner")?;
+
+        let shell = self.sandbox.describe() != "none (worker_shell disabled)";
+        let planner = Planner::new(Arc::clone(&self.client))
+            .conversational(self.target.clone(), aegis_agent::tools::specs(shell));
+
+        let mut mission = Mission::new(
             MissionConfig {
                 engagement: self.engagement.clone(),
                 target: self.target.clone(),
                 scope_summary: self.scope_summary.clone(),
                 max_steps: self.max_steps,
-                max_transport_errors: 3,
             },
-            Planner::new(Arc::clone(&self.client)),
+            planner,
             Arc::new(runner),
             self.sanitizer.clone(),
             Arc::clone(&self.memory),
             Arc::new(GuardGate::new((*self.engine).clone())),
             approver,
         )
-        .with_control(Arc::clone(&self.control)))
+        .with_control(Arc::clone(&self.control))
+        .with_sandbox(Arc::clone(&self.sandbox));
+
+        // The operator's own target is probed first, exactly as typed.
+        if let Ok(target) = Target::parse(&self.target) {
+            mission = mission.with_bootstrap(
+                Action::new(ActionKind::HttpRequest, target).with_method(HttpMethod::Get),
+            );
+        }
+        Ok(mission)
+    }
+
+    /// Which process is the chokepoint, for the banners.
+    #[must_use]
+    pub fn proxy_description(&self) -> String {
+        match &self.egress {
+            Some(address) => {
+                format!("{address} (external guard; its audit trail is the one to archive)")
+            }
+            None => format!(
+                "{} (in-process; every worker request goes through it)",
+                self.proxy_addr
+            ),
+        }
+    }
+
+    /// Human-readable sandbox description for the banner.
+    #[must_use]
+    pub fn sandbox(&self) -> &Arc<dyn Sandbox> {
+        &self.sandbox
     }
 
     /// Renders both reports from a finished mission.

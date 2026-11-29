@@ -19,6 +19,12 @@ pub struct Cli {
     #[arg(short, long, action = clap::ArgAction::Count, global = true)]
     pub verbose: u8,
 
+    /// Configuration file. Defaults to `$XDG_CONFIG_HOME/aegis/config.toml`
+    /// (or `~/.config/aegis/config.toml`); a `.env` in the working directory is
+    /// read first. Variables already exported always win.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub config: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
@@ -57,8 +63,70 @@ pub enum Command {
     /// Local web console: chat, approvals, target graph and the guard stream.
     Ui(UiArgs),
 
+    /// Web console on a target you own, in lab mode: private ranges allowed,
+    /// one command, no RoE file to write.
+    Lab(UiArgs),
+
+    /// Web console for a bug-bounty scope: `--scope "*.example.com"`, pentest
+    /// tiers, no private ranges.
+    Hunt(UiArgs),
+
+    /// Worker side: the process that executes commands for the agent.
+    #[command(subcommand)]
+    Worker(WorkerCommand),
+
     /// Report on the local environment.
     Doctor,
+}
+
+/// How much freedom the engagement grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ModeArg {
+    /// Read-only: tier 2 needs a human, tier 3 never runs.
+    Strict,
+    /// Ordinary pentest traffic: tier 2 unattended, tier 3 needs a human.
+    Pentest,
+    /// Pentest tiers plus private ranges, for a lab you own.
+    Lab,
+}
+
+impl From<ModeArg> for aegis_core::EngagementMode {
+    fn from(value: ModeArg) -> Self {
+        match value {
+            ModeArg::Strict => Self::Strict,
+            ModeArg::Pentest => Self::Pentest,
+            ModeArg::Lab => Self::Lab,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+pub enum WorkerCommand {
+    /// Run the sandbox worker: argv only, no shell, one workspace directory.
+    Serve(WorkerServeArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct WorkerServeArgs {
+    /// Address to listen on. Loopback only unless AEGIS_SANDBOX_ALLOW_REMOTE=1.
+    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8789")]
+    pub listen: String,
+
+    /// Bearer token. Generated and printed when absent.
+    #[arg(long, value_name = "HEX", env = "AEGIS_SANDBOX_TOKEN")]
+    pub token: Option<String>,
+
+    /// Directory commands run in and files are confined to.
+    #[arg(long, value_name = "DIR", default_value = "workspace")]
+    pub workspace: PathBuf,
+
+    /// Proxy exported to every command, so curl goes through the guard.
+    #[arg(long, value_name = "URL", env = "AEGIS_SANDBOX_PROXY")]
+    pub proxy: Option<String>,
+
+    /// Maximum bytes kept per output stream.
+    #[arg(long, value_name = "N", default_value_t = 262_144)]
+    pub max_output_bytes: usize,
 }
 
 /// How `aegis mission` drives the run.
@@ -76,20 +144,44 @@ pub struct MissionArgs {
     #[arg(value_name = "MODE", value_enum, default_value_t = MissionMode::Run)]
     pub mode: MissionMode,
 
-    /// Rules of Engagement file that bounds the mission.
+    /// Rules of Engagement file that bounds the mission. Without one, the
+    /// engagement is synthesised from --target or --scope and --mode.
     #[arg(long, value_name = "ROE")]
-    pub roe: PathBuf,
+    pub roe: Option<PathBuf>,
 
     /// In-scope target: host, host:port or http(s) URL.
     #[arg(long, value_name = "TARGET")]
-    pub target: String,
+    pub target: Option<String>,
+
+    /// In-scope pattern, e.g. `*.example.com`. Alternative to --target.
+    #[arg(long, value_name = "PATTERN")]
+    pub scope: Option<String>,
+
+    /// Engagement mode used when no RoE file is given.
+    #[arg(
+        long = "mode",
+        value_name = "MODE",
+        value_enum,
+        default_value_t = ModeArg::Pentest,
+        env = "AEGIS_DEFAULT_MODE"
+    )]
+    pub engagement_mode: ModeArg,
+
+    /// Shorthand for --mode lab.
+    #[arg(long, conflicts_with = "engagement_mode")]
+    pub lab: bool,
+
+    /// Worker sandbox URL, e.g. `http://127.0.0.1:8789`. Without it,
+    /// `worker_shell` is not offered to the model.
+    #[arg(long, value_name = "URL", env = "AEGIS_SANDBOX_URL")]
+    pub sandbox: Option<String>,
 
     /// Engagement identifier; defaults to the RoE engagement name.
     #[arg(long, value_name = "ID")]
     pub engagement: Option<String>,
 
     /// Maximum number of actions the agent may attempt.
-    #[arg(long, value_name = "N", default_value_t = 12)]
+    #[arg(long, value_name = "N", default_value_t = 12, env = "AEGIS_MAX_STEPS")]
     pub max_steps: usize,
 
     /// Directory for the Markdown and JSON reports.
@@ -102,7 +194,12 @@ pub struct MissionArgs {
     pub yes: bool,
 
     /// Seconds an operator has to answer an approval prompt.
-    #[arg(long, value_name = "SECS", default_value_t = 300)]
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 300,
+        env = "AEGIS_APPROVAL_TIMEOUT"
+    )]
     pub approval_timeout: u64,
 
     /// Public key that must verify `<ROE>.sig`, or the mission refuses to
@@ -113,20 +210,56 @@ pub struct MissionArgs {
     /// Use the model for extraction instead of the deterministic parser.
     #[arg(long)]
     pub llm_extraction: bool,
+
+    /// JSONL audit trail: a path, `stderr` or `none`.
+    #[arg(
+        long,
+        value_name = "SPEC",
+        default_value = "aegis-audit.jsonl",
+        env = "AEGIS_AUDIT_LOG"
+    )]
+    pub audit_log: String,
+
+    /// Sign every audit record with this Ed25519 key.
+    #[arg(long, value_name = "PATH", env = "AEGIS_AUDIT_KEY")]
+    pub audit_key: Option<PathBuf>,
 }
 
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct UiArgs {
-    /// Rules of Engagement file that bounds the session.
+    /// Rules of Engagement file that bounds the session. Without one, the
+    /// engagement is synthesised from --target or --scope and --mode.
     #[arg(long, value_name = "ROE")]
-    pub roe: PathBuf,
+    pub roe: Option<PathBuf>,
 
     /// Target to audit; defaults to the first in-scope domain.
     #[arg(long, value_name = "TARGET")]
     pub target: Option<String>,
 
+    /// In-scope pattern, e.g. `*.example.com`. Alternative to --target.
+    #[arg(long, value_name = "PATTERN")]
+    pub scope: Option<String>,
+
+    /// Engagement mode used when no RoE file is given.
+    #[arg(long, value_name = "MODE", value_enum, default_value_t = ModeArg::Pentest)]
+    pub mode: ModeArg,
+
+    /// Shorthand for --mode lab.
+    #[arg(long, conflicts_with = "mode")]
+    pub lab: bool,
+
+    /// Worker sandbox URL, e.g. `http://127.0.0.1:8789`. Without it,
+    /// `worker_shell` is not offered to the model.
+    #[arg(long, value_name = "URL", env = "AEGIS_SANDBOX_URL")]
+    pub sandbox: Option<String>,
+
     /// Console address. Loopback only unless --allow-remote is given.
-    #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8788")]
+    #[arg(
+        long,
+        value_name = "ADDR",
+        default_value = "127.0.0.1:8788",
+        env = "AEGIS_UI_LISTEN"
+    )]
     pub listen: String,
 
     /// Listen on a non-loopback address. The console is token-only: do not
@@ -135,7 +268,12 @@ pub struct UiArgs {
     pub allow_remote: bool,
 
     /// Audit trail: a path, `stderr` or `none`.
-    #[arg(long, value_name = "SPEC", default_value = "aegis-audit.jsonl")]
+    #[arg(
+        long,
+        value_name = "SPEC",
+        default_value = "aegis-audit.jsonl",
+        env = "AEGIS_AUDIT_LOG"
+    )]
     pub audit_log: String,
 
     /// Sign every audit record with this Ed25519 key.
@@ -155,7 +293,12 @@ pub struct UiArgs {
     pub max_steps: usize,
 
     /// Seconds an operator has to answer an approval before it is refused.
-    #[arg(long, value_name = "SECS", default_value_t = 300)]
+    #[arg(
+        long,
+        value_name = "SECS",
+        default_value_t = 300,
+        env = "AEGIS_APPROVAL_TIMEOUT"
+    )]
     pub approval_timeout: u64,
 
     /// Public key that must verify `<ROE>.sig`, or the console refuses to

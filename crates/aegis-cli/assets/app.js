@@ -48,11 +48,17 @@ async function api(path, body) {
 /* ---------- chat stream ---------- */
 
 function push(line) {
+  clearThinking();
   const box = el("div", `line ${line.kind || "agent"}`);
   if (line.meta) box.appendChild(el("div", "meta", line.meta));
   if (line.text) box.appendChild(el("div", "body", line.text));
   $("chat").appendChild(box);
   $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+function clearThinking() {
+  const line = $("thinking");
+  if (line) line.remove();
 }
 
 function divider(text) {
@@ -97,6 +103,48 @@ const handlers = {
       kind: "guard",
       meta: `guard · tier ${event.tier}`,
       text: `${verdict} ${event.action} ${event.target} [${event.code}]${reasons}`,
+    });
+  },
+
+  thinking(event) {
+    // A spinner line, replaced by the next event: the operator must see that
+    // the model is being asked something instead of a silent console.
+    let line = $("thinking");
+    if (!line) {
+      line = el("div", "divider thinking", "");
+      line.id = "thinking";
+      $("chat").appendChild(line);
+      $("chat").scrollTop = $("chat").scrollHeight;
+    }
+    line.textContent = `thinking (${event.label})…`;
+  },
+
+  tool_call(event) {
+    const rationale = event.rationale ? ` — ${event.rationale}` : "";
+    push({
+      kind: "action",
+      meta: `tool · ${clock()}`,
+      text: `${event.name} ${event.summary}${rationale}`,
+    });
+  },
+
+  tool_result(event) {
+    const code = event.exit_code === null || event.exit_code === undefined
+      ? ""
+      : ` exit ${event.exit_code}`;
+    const duration = event.duration_ms ? ` · ${event.duration_ms} ms` : "";
+    push({
+      kind: event.ok ? "note" : "error",
+      meta: `${event.name}${code}${duration}`,
+      text: event.summary,
+    });
+  },
+
+  target_error(event) {
+    push({
+      kind: "note",
+      meta: "target",
+      text: `${event.target}: ${event.error} (observation, the agent will pivot)`,
     });
   },
 

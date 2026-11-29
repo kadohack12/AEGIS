@@ -79,6 +79,8 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=64m
+      # The worker daemon runs one command at a time in this directory.
+      - /workspace:rw,nosuid,size=16m
     cap_drop:
       - ALL
     security_opt:

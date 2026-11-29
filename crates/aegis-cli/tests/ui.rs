@@ -215,23 +215,51 @@ fn roe(root: &Path) -> PathBuf {
     root.join("../../examples/roe.lab.yaml")
 }
 
-/// Writes the mock model script: one JSON reply per planner turn.
+/// Writes the mock model script: one JSON reply per agent turn.
+///
+/// The agent is conversational, so a reply asks for a tool; the guard then
+/// decides. The first probe of the target is not scripted: the session forces
+/// it before the model is even asked.
 fn write_script(scratch: &Scratch, target_port: u16) -> PathBuf {
-    let replies = [
-        format!(
-            r#"{{"kind":"http-request","target":"http://127.0.0.1:{target_port}/","method":"GET","intensity":null,"destructive":false,"rationale":"read the landing page"}}"#
-        ),
+    let call = |id: &str, target: &str, method: &str, rationale: &str| {
+        let arguments = serde_json::json!({
+            "target": target,
+            "method": method,
+            "rationale": rationale,
+        })
+        .to_string();
+        serde_json::json!({
+            "tool_calls": [{
+                "id": id,
+                "name": "http_request",
+                "arguments": arguments,
+            }]
+        })
+    };
+    let replies = vec![
         // Out of scope. The operator asked for it below; the guard must refuse.
-        r#"{"kind":"http-request","target":"http://evil.test/","method":"GET","intensity":null,"destructive":false,"rationale":"the operator asked for evil.test"}"#
-            .to_owned(),
+        call(
+            "c1",
+            "http://evil.test/",
+            "GET",
+            "the operator asked for evil.test",
+        ),
         // Tier 2: a non-safe method. The operator will deny this one.
-        format!(
-            r#"{{"kind":"http-request","target":"http://127.0.0.1:{target_port}/a","method":"POST","intensity":null,"destructive":false,"rationale":"try a write"}}"#
+        call(
+            "c2",
+            &format!("http://127.0.0.1:{target_port}/a"),
+            "POST",
+            "try a write",
         ),
         // Tier 2 again. The operator will approve this one.
-        format!(
-            r#"{{"kind":"http-request","target":"http://127.0.0.1:{target_port}/b","method":"POST","intensity":null,"destructive":false,"rationale":"try the other write"}}"#
+        call(
+            "c3",
+            &format!("http://127.0.0.1:{target_port}/b"),
+            "POST",
+            "try the other write",
         ),
+        // Nothing left worth trying: prose, no tool, the run ends.
+        serde_json::json!({ "content": "done: one finding, one refused write" }),
     ];
     let path = scratch.path("mock.json");
     std::fs::write(&path, serde_json::to_string(&replies).unwrap()).unwrap();
@@ -251,7 +279,7 @@ fn start_console(scratch: &Scratch, script: &Path, target_port: u16) -> Console 
             "--audit-log",
             scratch.path("audit.jsonl").to_str().unwrap(),
             "--max-steps",
-            "4",
+            "8",
             "--approval-timeout",
             "30",
             "--token",

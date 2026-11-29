@@ -17,7 +17,7 @@
 //! Rust validation, so a model that hallucinates an out-of-shape value cannot
 //! get it past the boundary.
 
-mod defang;
+pub mod defang;
 mod heuristic;
 mod validate;
 
