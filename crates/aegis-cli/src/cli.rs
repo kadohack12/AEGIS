@@ -44,8 +44,47 @@ pub enum Command {
         roe: PathBuf,
     },
 
+    /// Run an autonomous mission against one in-scope target.
+    Mission(MissionArgs),
+
     /// Report on the local environment.
     Doctor,
+}
+
+#[derive(Debug, Args)]
+pub struct MissionArgs {
+    /// Rules of Engagement file that bounds the mission.
+    #[arg(long, value_name = "ROE")]
+    pub roe: PathBuf,
+
+    /// In-scope target: host, host:port or http(s) URL.
+    #[arg(long, value_name = "TARGET")]
+    pub target: String,
+
+    /// Engagement identifier; defaults to the RoE engagement name.
+    #[arg(long, value_name = "ID")]
+    pub engagement: Option<String>,
+
+    /// Maximum number of actions the agent may attempt.
+    #[arg(long, value_name = "N", default_value_t = 12)]
+    pub max_steps: usize,
+
+    /// Directory for the Markdown and JSON reports.
+    #[arg(long, value_name = "DIR", default_value = "reports")]
+    pub out: PathBuf,
+
+    /// Approve every human-gated action without asking. Dangerous: only for a
+    /// rehearsal against a lab you own.
+    #[arg(long)]
+    pub yes: bool,
+
+    /// Seconds an operator has to answer an approval prompt.
+    #[arg(long, value_name = "SECS", default_value_t = 300)]
+    pub approval_timeout: u64,
+
+    /// Use the model for extraction instead of the deterministic parser.
+    #[arg(long)]
+    pub llm_extraction: bool,
 }
 
 #[derive(Debug, Subcommand)]

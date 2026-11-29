@@ -67,6 +67,27 @@ jobs:
             exit 1
           fi
 
+  mission:
+    name: offline mission e2e
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the binary
+        run: cargo build --locked --bin aegis
+
+      # Fake target + guard proxy + mock model: no token, no internet.
+      # The script asserts that two verified findings are produced, that the
+      # injected instruction is neutralised, and that the replay commands are
+      # present in the report.
+      - name: Run the mission harness
+        run: bash scripts/e2e-mission.sh
+
   supply-chain:
     name: cargo deny
     runs-on: ubuntu-latest

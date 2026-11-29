@@ -168,6 +168,35 @@ request through the proxy is answered.
 | Client sends a chunked request body | not forwarded (unsupported transfer encoding) |
 | More than 256 concurrent connections | `deny`, `too_many_connections`, 503 |
 
+## The agent layer (v0.3)
+
+`aegis-agent` reasons; it never touches the network and never spawns a process.
+
+```text
+llm ──▶ planner ──▶ Action ──▶ gate ──▶ approver ──▶ executor (worker)
+                                   │                       │
+                                   ▼                       ▼
+                                 memory ◀── graph ◀── sanitizer ◀── ToolOutput
+                                   │
+                                   ▼
+                                evidence ──▶ report
+```
+
+| Module | Responsibility | Deliberately unable to |
+| --- | --- | --- |
+| `llm` | one chat interface over OpenAI, OpenRouter, Ollama, vLLM and Anthropic; credentials from the environment only | read a key from a file, log a key |
+| `sanitizer` | turn untrusted output into typed facts; defang instruction-like spans | run a tool, decide an action |
+| `graph` | hold what was observed, anchored to an asset | accept a fact with no anchor |
+| `planner` | pick exactly one action, per-role whitelist, loop detection | emit free-form commands |
+| `memory` | persist graph, findings, actions (in-memory or PostgreSQL + pgvector) | store an unverified finding |
+| `worker` | execute HTTP-shaped actions through the proxy | use `docker.sock`, `sh -c`, the filesystem, or a direct route |
+| `hitl` | block on a human for Tier 2/3 | default to approval |
+| `evidence` | prove a finding is replayable | trust model text for a hash |
+| `mission` | run the loop in a fixed order | skip the gate or the approver |
+
+The direction of trust is one-way: each layer only trusts the one below it, and
+no layer can widen what the layer below allows.
+
 ## Extending
 
 - **New action kind** → `ActionKind` + `classify()` + tests (see CONTRIBUTING).

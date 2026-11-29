@@ -257,10 +257,7 @@ impl LlmConfig {
 
         let base_url = match read("AEGIS_LLM_BASE_URL") {
             Some(url) => url.trim_end_matches('/').to_owned(),
-            None => provider
-                .default_base_url()
-                .ok_or(LlmError::NotConfigured)?
-                .to_owned(),
+            None => provider.default_base_url().unwrap_or_default().to_owned(),
         };
 
         let api_key = read("AEGIS_LLM_API_KEY");
@@ -330,7 +327,10 @@ impl LlmConfig {
                 Ok(Box::new(OpenAiClient::from_config(self)?))
             }
             Provider::Anthropic => Ok(Box::new(AnthropicClient::from_config(self)?)),
-            Provider::Mock => Err(LlmError::NotConfigured),
+            Provider::Mock => {
+                let script = std::env::var("AEGIS_LLM_MOCK_SCRIPT").ok();
+                Ok(Box::new(mock_from_script(script.as_deref())?))
+            }
         }
     }
 
@@ -380,6 +380,28 @@ where
                 reason: error.to_string(),
             }),
     }
+}
+
+/// Parse `AEGIS_LLM_MOCK_SCRIPT`: a JSON array of strings, or `@file`.
+pub(crate) fn mock_from_script(script: Option<&str>) -> Result<MockLlmClient, LlmError> {
+    let Some(script) = script else {
+        return Err(LlmError::MissingEnv("AEGIS_LLM_MOCK_SCRIPT"));
+    };
+    let raw = match script.trim().strip_prefix('@') {
+        Some(path) => std::fs::read_to_string(path).map_err(|error| LlmError::InvalidEnv {
+            name: "AEGIS_LLM_MOCK_SCRIPT",
+            reason: format!("cannot read {path}: {error}"),
+        })?,
+        None => script.to_owned(),
+    };
+    let replies: Vec<String> =
+        serde_json::from_str(&raw).map_err(|error| LlmError::InvalidEnv {
+            name: "AEGIS_LLM_MOCK_SCRIPT",
+            reason: format!("expected a JSON array of strings: {error}"),
+        })?;
+    Ok(MockLlmClient::from_script(
+        replies.into_iter().map(MockReply::text),
+    ))
 }
 
 /// Provider error bodies are echoed back, so keep them short and on one line.

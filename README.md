@@ -7,9 +7,9 @@
 [![CI](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml/badge.svg)](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-1.84%2B-orange.svg)](rust-toolchain.toml)
-[![Status](https://img.shields.io/badge/status-v0.2%20egress%20proxy-yellow.svg)](#roadmap)
+[![Status](https://img.shields.io/badge/status-v0.3%20mission%20engine-yellow.svg)](#roadmap)
 
-[Why](#why-aegis) · [Security model](#the-security-model) · [Architecture](#architecture) · [Quickstart](#quickstart) · [RoE format](#the-rules-of-engagement) · [Roadmap](#roadmap)
+[Why](#why-aegis) · [Security model](#the-security-model) · [Architecture](#architecture) · [Quickstart](#quickstart) · [Mission](#running-a-mission) · [RoE format](#the-rules-of-the-engagement) · [Roadmap](#roadmap)
 
 </div>
 
@@ -183,6 +183,53 @@ curl -x socks5h://127.0.0.1:1080 https://acme.example/        # SOCKS5, same pol
 | `4` | `deny` |
 | `1` | error (bad file, bad argument) |
 
+### Running a mission
+
+A mission is the whole pipeline: the planner proposes, the guard decides, a
+human answers for Tier 2/3, the worker executes through the proxy, the
+sanitizer reduces the output to typed facts, and a finding is stored only if its
+evidence verifies.
+
+```bash
+# 1. The egress proxy must be running: the worker refuses to start without it.
+./target/release/aegis guard serve --roe examples/roe.lab.yaml \
+  --listen 127.0.0.1:8787 --proxy-listen 127.0.0.1:8888 --audit-log audit.jsonl &
+
+# 2. Point the agent at a model (OpenAI, OpenRouter, Ollama, vLLM or Anthropic).
+export AEGIS_EGRESS_PROXY=127.0.0.1:8888
+export AEGIS_LLM_PROVIDER=openrouter
+export AEGIS_LLM_MODEL=anthropic/claude-sonnet-4.5
+export AEGIS_LLM_API_KEY=...            # environment only, never a file
+
+# 3. Run it. Tier 2/3 actions stop and ask on the terminal.
+./target/release/aegis mission \
+  --roe examples/roe.lab.yaml --target http://127.0.0.1:8080/ \
+  --max-steps 12 --out reports
+```
+
+```console
+$ ./target/release/aegis mission --roe examples/roe.lab.yaml \
+    --target http://127.0.0.1:8080/ --yes --out reports
+mission   : LAB-LOCAL
+stopped   : max_steps
+actions   : 2
+refusals  : 0
+findings  : 2
+hosts     : 1
+report    : reports/LAB-LOCAL.md
+machine   : reports/LAB-LOCAL.json
+```
+
+The offline demo needs no token and no internet access: a fake target, the real
+guard proxy and a scripted model. It is what CI runs.
+
+```bash
+bash scripts/e2e-mission.sh
+```
+
+See [docs/mission.md](docs/mission.md) for the pipeline, the guarantees and every
+environment variable.
+
 ### Docker
 
 ```bash
@@ -335,12 +382,14 @@ Full field reference: [docs/roe-reference.md](docs/roe-reference.md).
 ├── crates/
 │   ├── aegis-core/        # RoE model, action vocabulary, loop detector
 │   ├── aegis-guard/       # scope matcher, tier policy, circuit breaker, HTTP service
+│   ├── aegis-agent/       # planner, sanitizer, memory, worker, mission, evidence
 │   └── aegis-cli/         # `aegis` binary (CLI + TUI)
 ├── docker/                # orchestrator + worker images, Postgres/pgvector schema
 ├── examples/              # roe.example.yaml, roe.lab.yaml
 ├── docs/                  # architecture, threat model, RoE reference
 ├── tests/fixtures/        # RoE used by the Docker e2e harness
 ├── scripts/e2e-proxy.sh   # end-to-end proof of the egress proxy
+├── scripts/e2e-mission.sh # offline mission: fake target + proxy + mock model
 ├── deny.toml              # cargo-deny policy (advisories, licences, sources)
 ├── docker-compose.yml
 ├── docker-compose.e2e.yml
@@ -352,9 +401,9 @@ Full field reference: [docs/roe-reference.md](docs/roe-reference.md).
 | Version | Theme | Content |
 | --- | --- | --- |
 | **v0.1** | Guardrails & CLI | RoE parser + validator, deterministic scope matcher, tier policy, circuit breaker, evaluation service, TUI, CI. |
-| **v0.2** | Egress proxy | HTTP/CONNECT/SOCKS5 proxy with DNS pinning and per-address validation, global rate limiter, JSONL audit trail, Docker e2e proof, `cargo deny` in CI. **← you are here** |
-| **v0.3** | Dispatch & memory | Worker dispatch over a job queue, pgvector findings, evidence capture, signed audit log |
-| **v0.4** | Multi-agent handoffs | Agent registry, handoff protocol, loop/regression detection wired to the orchestrator, evidence-only reporting (no claim without an artefact) |
+| **v0.2** | Egress proxy | HTTP/CONNECT/SOCKS5 proxy with DNS pinning and per-address validation, global rate limiter, JSONL audit trail, Docker e2e proof, `cargo deny` in CI. |
+| **v0.3** | Agent & mission | Provider-agnostic LLM client, prompt-injection sanitizer, target graph, role-scoped planner, pgvector memory, restricted worker, HITL approvals, verified-only evidence, Markdown/JSON reports, offline mission e2e. **← you are here** |
+| **v0.4** | Dispatch & scale | Job queue across several workers, port-scan and TLS actions, signed audit log, agent registry |
 
 Non-goals, stated up front: AEGIS will not ship exploit payloads, will not run
 outside a declared window, and will not produce a finding without evidence.
@@ -363,14 +412,19 @@ outside a declared window, and will not produce a finding without evidence.
 
 Being explicit is cheaper than being wrong:
 
-- no LLM client yet — the repository ships the guard and the contract, not the
-  agent;
+- the worker only executes HTTP-shaped actions (`http-request`,
+  `content-discovery`, `service-probe`, `tls-handshake`); port scanning,
+  exploitation and credential attacks are refused, not faked;
 - the proxy enforces the scope for anything that speaks HTTP or SOCKS5; a raw
   TCP client written by an agent is stopped by the network topology (no route),
   not by the policy engine, so it gets no audit line;
 - TLS traffic is tunnelled, not inspected: the proxy decides *where* a connection
   goes, not what it contains;
-- no persistence wiring (the schema exists, the writers do not);
+- the mission runs one action at a time on a single worker: no job queue yet,
+  and no resumption after a crash (the graph is persisted, the transcript is
+  not);
+- findings are verified structurally (replayable request, body hash, allow
+  decision), not re-executed automatically;
 - no authentication on the guard API (loopback only).
 
 ## Contributing
@@ -384,7 +438,8 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo deny check          # advisories, licences, banned crates, sources
-bash scripts/e2e-proxy.sh # needs Docker; ~3 minutes
+bash scripts/e2e-mission.sh # offline mission, no token needed; ~5 seconds
+bash scripts/e2e-proxy.sh   # needs Docker; ~3 minutes
 ```
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a PR.
