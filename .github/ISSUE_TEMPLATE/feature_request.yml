@@ -1,0 +1,46 @@
+name: Feature request
+description: Propose a capability, an action kind or a guardrail
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        AEGIS accepts capability only when it comes with a deterministic check.
+        Explain what the guardrail should be, not only what the agent should do.
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What can an operator not do today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: Command, API or RoE shape you have in mind.
+    validations:
+      required: true
+  - type: dropdown
+    id: tier
+    attributes:
+      label: Proposed tier
+      options:
+        - "tier 0 - passive"
+        - "tier 1 - safe active"
+        - "tier 2 - intrusive, human approval"
+        - "tier 3 - high impact, denied by default"
+        - "not an action (tooling, docs, CI)"
+    validations:
+      required: true
+  - type: textarea
+    id: guardrail
+    attributes:
+      label: Guardrail and tests
+      description: How does the guard decide? Which negative cases must be tested?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered

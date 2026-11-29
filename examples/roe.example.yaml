@@ -1,0 +1,63 @@
+# Rules of Engagement — modèle AEGIS
+#
+# Tout ce qui n'est pas explicitement listé ici est refusé. Les champs inconnus
+# provoquent un rejet : une faute de frappe ne peut pas élargir le périmètre en
+# silence.
+
+apiVersion: aegis.dev/v1
+kind: RulesOfEngagement
+
+metadata:
+  engagement: ACME-EXTERNAL-Q4
+  client: ACME Corp
+  operator: kadohack12
+  authorized_by: "CISO ACME <ciso@acme.example>"
+  authorization_ref: PO-2026-0421
+  valid_from: 2026-11-01T00:00:00Z
+  valid_until: 2027-06-30T23:59:59Z
+
+scope:
+  # Noms exacts ou joker d'un seul niveau à gauche : "*.acme.example".
+  domains:
+    - acme.example
+    - "*.acme.example"
+
+  # Réseaux autorisés, en notation CIDR. "/0" est refusé par le validateur.
+  cidrs:
+    - 203.0.113.0/24
+
+  # Ports TCP autorisés : valeur simple ou plage inclusive.
+  ports:
+    - 80
+    - 443
+    - "8000-8010"
+
+  # Verbes HTTP autorisés pour les actions http-request.
+  methods: [GET, HEAD]
+
+  # Les exclusions l'emportent toujours sur les inclusions.
+  exclude:
+    domains:
+      - admin.acme.example
+      - "*.billing.acme.example"
+    cidrs:
+      - 203.0.113.128/25
+
+constraints:
+  max_rps: 5
+  max_requests: 20000
+  allow_private_ranges: false
+  follow_redirects: false
+  max_redirects: 0
+  max_runtime_minutes: 240
+
+authorization:
+  # 0 = passif, 1 = actif sûr, 2 = intrusif, 3 = fort impact.
+  tiers:
+    0: auto
+    1: auto
+    2: human
+    3: forbidden
+  approvers:
+    - kadohack12
+  hitl: tui

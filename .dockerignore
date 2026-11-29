@@ -1,0 +1,11 @@
+target/
+.git/
+.github/
+.openhands/
+.venv/
+venv/
+*.log
+.env
+.env.*
+reports/
+docs/

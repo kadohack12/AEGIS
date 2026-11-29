@@ -1,13 +1,22 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Python (tooling, future workers)
 __pycache__/
 *.py[cod]
 .venv/
 venv/
-.env
-.env.*
-*.log
-.scope.local.*
-reports/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+
+# Local agent state
 .openhands/
+
+# Secrets and local overrides
+.env
+.env.*
+*.log
+reports/
+.scope.local.*

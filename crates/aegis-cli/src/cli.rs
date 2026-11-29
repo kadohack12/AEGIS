@@ -1,0 +1,122 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand};
+
+/// AEGIS — autonomous security auditing, bounded by a signed scope.
+#[derive(Debug, Parser)]
+#[command(
+    name = "aegis",
+    version,
+    about = "Autonomous security auditing, bounded by a signed scope",
+    long_about = "AEGIS orchestrates audit agents behind deterministic guardrails.\n\
+                  No action runs unless the Rules of Engagement authorise it.",
+    propagate_version = true,
+    disable_help_subcommand = true,
+    arg_required_else_help = true
+)]
+pub struct Cli {
+    /// Increase verbosity (repeatable: -v, -vv, -vvv).
+    #[arg(short, long, action = clap::ArgAction::Count, global = true)]
+    pub verbose: u8,
+
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Inspect and validate a Rules of Engagement file.
+    #[command(subcommand)]
+    Roe(RoeCommand),
+
+    /// Evaluate an action against the scope and the tier policy.
+    #[command(subcommand)]
+    Policy(PolicyCommand),
+
+    /// Expose the guardrails as a network service.
+    #[command(subcommand)]
+    Guard(GuardCommand),
+
+    /// Interactive terminal dashboard.
+    Tui {
+        /// Rules of Engagement file to watch.
+        #[arg(long, value_name = "ROE")]
+        roe: PathBuf,
+    },
+
+    /// Report on the local environment.
+    Doctor,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum RoeCommand {
+    /// Validate a RoE and print the compiled scope.
+    Validate {
+        #[arg(value_name = "ROE")]
+        path: PathBuf,
+        /// Machine-readable output for CI.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Print a normalised RoE (YAML by default).
+    Show {
+        #[arg(value_name = "ROE")]
+        path: PathBuf,
+        /// Emit JSON instead of YAML.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PolicyCommand {
+    /// Evaluate one action; the exit code is CI-friendly.
+    Check(PolicyCheckArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PolicyCheckArgs {
+    /// Rules of Engagement file to enforce.
+    #[arg(long, value_name = "ROE")]
+    pub roe: PathBuf,
+
+    /// Action kind: passive-analysis, dns-lookup, tls-handshake, http-request,
+    /// port-scan, service-probe, content-discovery, vulnerability-scan,
+    /// exploit-attempt, credential-attack, data-exfiltration, file-write.
+    #[arg(long, value_name = "KIND")]
+    pub kind: String,
+
+    /// Target: hostname, IP or URL.
+    #[arg(long, value_name = "TARGET")]
+    pub target: String,
+
+    /// HTTP verb for an http-request action (GET, HEAD, POST, ...).
+    #[arg(long, value_name = "METHOD")]
+    pub method: Option<String>,
+
+    /// Intensity: light, normal, aggressive.
+    #[arg(long, value_name = "LEVEL", default_value = "normal")]
+    pub intensity: String,
+
+    /// Flag the action as destructive (forces tier 3).
+    #[arg(long)]
+    pub destructive: bool,
+
+    /// Machine-readable output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum GuardCommand {
+    /// Serve the evaluation API (POST /v1/evaluate) on a local address.
+    Serve {
+        #[arg(long, value_name = "ROE")]
+        roe: PathBuf,
+
+        /// Listen address. Loopback by default.
+        #[arg(long, value_name = "ADDR", default_value = "127.0.0.1:8787")]
+        listen: String,
+    },
+}
