@@ -24,6 +24,7 @@ pub mod graph;
 pub mod hitl;
 pub mod llm;
 pub mod memory;
+pub mod mission;
 pub mod planner;
 pub mod report;
 pub mod sanitizer;
