@@ -523,7 +523,20 @@ fn chat_cannot_widen_the_scope_and_tier_two_waits_for_a_human() {
     );
     assert_eq!(approved.status, 202);
 
-    // The mission ends on its step budget; the report is then served.
+    // The console keeps the session open after a prose answer, so the operator
+    // ends it explicitly; the report is then served.
+    let idle = wait_for(addr, "the end of a turn", |view| {
+        view["state"]["idle"] == true
+    });
+    assert!(idle["finished"] == false);
+    let abort = request(
+        addr,
+        "POST",
+        "/api/control",
+        &json_headers(),
+        Some(r#"{"action":"abort"}"#),
+    );
+    assert_eq!(abort.status, 202);
     wait_for(addr, "the end of the mission", |view| {
         view["finished"] == true
     });

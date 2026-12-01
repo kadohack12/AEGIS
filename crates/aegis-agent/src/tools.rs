@@ -269,13 +269,17 @@ pub fn parse_call(name: &str, arguments: &Value) -> Result<ToolRequest, ToolErro
 /// It states the two rules that matter and nothing that could be read as a
 /// permission: the guard decides, not the prompt.
 #[must_use]
-pub fn system_prompt(scope_summary: &str, target: &str, shell: bool) -> String {
+pub fn system_prompt(scope_summary: &str, target: &str, shell: bool, interactive: bool) -> String {
     let mut prompt = format!(
         "You are AEGIS, an autonomous security auditor working inside an authorised engagement.\n\
          Target: {target}\n\
          Scope: {scope_summary}\n\n\
          You work like a careful pentester: observe, form one hypothesis, test it, read the \
-         answer, then decide. Talk to the operator in the same language they use, briefly.\n\n\
+         answer, then decide. Talk to the operator in the same language they use, briefly.\n\
+         A turn is not a single request: chain the useful actions a scope allows before you \
+         conclude. Read the landing page, then its headers, cookies and technologies, then the \
+         endpoints it links to, then the configuration mistakes those reveal. One request and a \
+         summary is not an audit.\n\n\
          Rules you cannot change:\n\
          - Every action is checked by a deterministic guard. Out-of-scope assets, unauthorised \
            ports and methods, and forbidden tiers are refused. A refusal is final: read the reason \
@@ -298,10 +302,19 @@ pub fn system_prompt(scope_summary: &str, target: &str, shell: bool) -> String {
              http_request and explain to the operator what you would run.\n",
         );
     }
-    prompt.push_str(
-        "\nWhen you have nothing left worth trying, answer in prose without calling a tool. \
-         That ends the run.",
-    );
+    if interactive {
+        prompt.push_str(
+            "\nWhen this burst is done, answer in prose without calling a tool: the operator \
+             reads it and can send you further. Nothing is lost — the conversation, the target \
+             graph and the guard stay where they are, and a message from the operator starts \
+             the next turn.",
+        );
+    } else {
+        prompt.push_str(
+            "\nWhen you have nothing left worth trying, answer in prose without calling a tool. \
+             That ends the run.",
+        );
+    }
     prompt
 }
 
@@ -382,7 +395,7 @@ mod tests {
 
     #[test]
     fn the_prompt_states_that_the_guard_decides() {
-        let prompt = system_prompt("domains: a.test", "http://a.test", true);
+        let prompt = system_prompt("domains: a.test", "http://a.test", true, false);
         assert!(prompt.contains("deterministic guard"));
         assert!(prompt.contains("refusal is final"));
         assert!(prompt.contains("worker_shell"));

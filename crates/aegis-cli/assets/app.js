@@ -8,6 +8,7 @@ const $ = (id) => document.getElementById(id);
 const state = {
   pending: null,
   finished: false,
+  idle: false,
   guardRows: 0,
   denied: 0,
   chat: [],
@@ -83,7 +84,10 @@ const handlers = {
   },
 
   proposal(event) {
+    state.idle = false;
     $("chip-role").textContent = `role: ${event.role}`;
+    $("chip-state").textContent = "live";
+    $("chip-state").className = "chip live";
     push({
       kind: "thought",
       meta: `${event.role} · ${clock()}`,
@@ -109,6 +113,12 @@ const handlers = {
   thinking(event) {
     // A spinner line, replaced by the next event: the operator must see that
     // the model is being asked something instead of a silent console.
+    state.idle = false;
+    $("chip-state").textContent = "agent thinking…";
+    $("chip-state").className = "chip warn";
+    // The banner only exists for a live request: a stale one would read as
+    // "tier 2 approval required" while the agent is merely waiting on Ollama.
+    if (!state.pending) $("hitl").hidden = true;
     let line = $("thinking");
     if (!line) {
       line = el("div", "divider thinking", "");
@@ -116,7 +126,17 @@ const handlers = {
       $("chat").appendChild(line);
       $("chat").scrollTop = $("chat").scrollHeight;
     }
-    line.textContent = `thinking (${event.label})…`;
+    line.textContent = `Agent thinking… (${event.label})`;
+  },
+
+  idle(event) {
+    // End of turn, not end of session: the operator can answer.
+    state.idle = true;
+    clearThinking();
+    if (!state.pending) $("hitl").hidden = true;
+    $("chip-state").textContent = "waiting for you";
+    $("chip-state").className = "chip warn";
+    divider(`idle — ${event.message}`);
   },
 
   tool_call(event) {
@@ -214,7 +234,9 @@ const handlers = {
 
   stopped(event) {
     state.finished = true;
+    state.idle = false;
     state.pending = null;
+    clearThinking();
     $("hitl").hidden = true;
     $("chip-state").textContent = `stopped: ${event.reason}`;
     $("chip-state").className = "chip";
@@ -312,6 +334,10 @@ function applySnapshot(snapshot) {
     $("chip-state").textContent = `stopped: ${snapshot.stopped}`;
   } else if (snapshot.paused) {
     $("chip-state").textContent = "paused";
+    $("chip-state").className = "chip warn";
+  } else if (snapshot.idle) {
+    state.idle = true;
+    $("chip-state").textContent = "waiting for you";
     $("chip-state").className = "chip warn";
   }
   $("stat-hosts").textContent = snapshot.hosts || 0;

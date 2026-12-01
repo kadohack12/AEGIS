@@ -411,6 +411,8 @@ pub struct Planner {
     target: String,
     tools: Vec<ToolSpec>,
     messages: Vec<ChatMessage>,
+    /// The session outlives a turn: the prompt says so.
+    interactive: bool,
 }
 
 /// Ceiling on the conversation kept in memory. Old turns are dropped in
@@ -439,7 +441,15 @@ impl Planner {
             target: String::new(),
             tools: Vec::new(),
             messages: Vec::new(),
+            interactive: false,
         }
+    }
+
+    /// Marks the session as one that resumes after a prose answer.
+    #[must_use]
+    pub const fn interactive(mut self, interactive: bool) -> Self {
+        self.interactive = interactive;
+        self
     }
 
     /// Switches to the conversational tool-calling agent.
@@ -517,6 +527,7 @@ impl Planner {
                     self.tools
                         .iter()
                         .any(|tool| tool.name == crate::tools::WORKER_SHELL),
+                    self.interactive,
                 )));
         }
         let situation = situation_message(context);
@@ -529,9 +540,15 @@ impl Planner {
             .with_tools(self.tools.clone())
             .max_tokens(2048);
         let response = self.client.complete(&request)?;
-        let say = response.content.trim().to_owned();
+        let (say, calls) = match self.rescue_inline(&response) {
+            Some((prose, rescued)) => (prose, rescued),
+            None => (
+                response.content.trim().to_owned(),
+                response.tool_calls.clone(),
+            ),
+        };
 
-        if response.tool_calls.is_empty() {
+        if calls.is_empty() {
             if say.is_empty() {
                 return Ok(Turn::Stop(StopReason::InvalidProposals { attempts: 1 }));
             }
@@ -540,7 +557,7 @@ impl Planner {
         }
 
         let mut broken = None;
-        for call in &response.tool_calls {
+        for call in &calls {
             let signature = tool_signature(call);
             if let LoopVerdict::Break { repeats } = self.loop_detector.observe(signature) {
                 broken = Some(repeats);
@@ -548,15 +565,30 @@ impl Planner {
         }
         self.messages.push(ChatMessage::assistant_with_tools(
             say.clone(),
-            response.tool_calls.clone(),
+            calls.clone(),
         ));
         if let Some(repeats) = broken {
             return Ok(Turn::Stop(StopReason::LoopBroken { repeats }));
         }
-        Ok(Turn::Tools {
-            say,
-            calls: response.tool_calls,
-        })
+        Ok(Turn::Tools { say, calls })
+    }
+
+    /// A model that wrote its call into the prose instead of the `tool_calls`
+    /// field: the same turn, read back as a typed call.
+    ///
+    /// `None` when the provider filled the field, or when the prose holds
+    /// nothing that names a tool the model was given.
+    fn rescue_inline(&self, response: &crate::llm::LlmResponse) -> Option<(String, Vec<ToolCall>)> {
+        if !response.tool_calls.is_empty() {
+            return None;
+        }
+        let known: Vec<&str> = self.tools.iter().map(|tool| tool.name.as_str()).collect();
+        let rescued = crate::llm::inline::rescue(&response.content, &known);
+        if rescued.calls.is_empty() {
+            return None;
+        }
+        // The JSON was the message: nothing worth showing is left of it.
+        Some((rescued.prose, rescued.calls))
     }
 
     /// Drops the oldest exchange while keeping calls and their results paired.
@@ -675,6 +707,59 @@ mod tests {
         format!(
             r#"{{"kind":"{kind}","target":"{target}","method":"GET","intensity":null,"destructive":false,"rationale":"because"}}"#
         )
+    }
+
+    fn conversational(client: Arc<MockLlmClient>) -> Planner {
+        Planner::new(client as Arc<dyn crate::llm::LlmClient>)
+            .conversational("http://192.168.100.1", crate::tools::specs(false))
+    }
+
+    #[test]
+    fn a_local_model_that_pastes_its_call_in_the_prose_still_gets_a_tool_turn() {
+        // Verbatim shape produced by qwen2.5-coder through Ollama: the call is
+        // in `content`, `tool_calls` is empty.
+        let content = "Let's start by checking the index page of the target. \
+                       {\"name\": \"http_request\", \"arguments\": {\"target\": \"http://192.168.100.1/\", \
+                       \"method\": \"GET\", \"rationale\": \"read the landing page\"}}";
+        let client = Arc::new(MockLlmClient::from_script([MockReply::text(content)]));
+        let mut planner = conversational(Arc::clone(&client));
+
+        let turn = planner.next_turn(&context(AgentRole::Recon)).expect("turn");
+        match turn {
+            Turn::Tools { say, calls } => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(calls[0].name, "http_request");
+                let arguments = calls[0].arguments_json().expect("arguments");
+                assert_eq!(arguments["target"], "http://192.168.100.1/");
+                assert_eq!(say, "Let's start by checking the index page of the target.");
+                assert!(!say.contains("{\"name\""));
+            }
+            other => panic!("expected a tool turn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn prose_without_a_call_is_still_an_answer() {
+        let client = Arc::new(MockLlmClient::from_script([MockReply::text(
+            "The index page answers 200, nothing else to try.",
+        )]));
+        let mut planner = conversational(client);
+
+        let turn = planner.next_turn(&context(AgentRole::Recon)).expect("turn");
+        assert_eq!(
+            turn,
+            Turn::Say("The index page answers 200, nothing else to try.".to_owned())
+        );
+    }
+
+    #[test]
+    fn an_inline_call_naming_an_unknown_tool_is_left_as_prose() {
+        let content = "I will use {\"name\": \"shell\", \"arguments\": {\"argv\": [\"id\"]}}";
+        let client = Arc::new(MockLlmClient::from_script([MockReply::text(content)]));
+        let mut planner = conversational(client);
+
+        let turn = planner.next_turn(&context(AgentRole::Recon)).expect("turn");
+        assert!(matches!(turn, Turn::Say(_)), "{turn:?}");
     }
 
     #[test]

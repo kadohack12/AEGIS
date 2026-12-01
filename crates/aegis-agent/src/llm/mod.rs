@@ -14,6 +14,7 @@
 //! the repository, never logged, and never printed by `Debug`.
 
 mod anthropic;
+pub mod inline;
 mod mock;
 mod openai;
 
