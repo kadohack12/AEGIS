@@ -1,25 +1,15 @@
 //! `aegis mission` — wire the agent to the guard, the worker and the operator.
 
 use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_agent::hitl::{ApprovalChannel, Approver, ChannelApprover, Decision};
-use aegis_agent::llm::LlmConfig;
-use aegis_agent::memory::{InMemoryStore, MemoryStore, PostgresStore};
-use aegis_agent::mission::{Mission, MissionConfig};
-use aegis_agent::planner::Planner;
-use aegis_agent::report::{render_json, render_markdown, ReportMeta};
-use aegis_agent::sanitizer::Sanitizer;
-use aegis_agent::worker::{Runner, RunnerConfig, WorkerError};
-use aegis_core::RoE;
-use aegis_guard::PolicyEngine;
-use anyhow::{anyhow, Context, Result};
+use anyhow::Result;
 use std::process::ExitCode;
 
 use crate::cli::MissionArgs;
-use crate::session::{describe_scope, now, GuardGate};
+use crate::session::{Session, SessionConfig};
 
 /// Approves everything. Only reachable through an explicit `--yes`.
 struct YesApprover;
@@ -31,43 +21,25 @@ impl Approver for YesApprover {
 }
 
 pub fn run(args: &MissionArgs) -> Result<ExitCode> {
-    crate::session::verify_roe_signature(&args.roe, args.pubkey.as_deref())?;
-    let roe =
-        RoE::load(&args.roe).with_context(|| format!("loading RoE {}", args.roe.display()))?;
-    let engine = PolicyEngine::from_roe(&roe).context("compiling the scope")?;
-    let summary = engine.scope().summary();
-
-    let config = LlmConfig::from_env().context(
-        "reading the model configuration: set AEGIS_LLM_PROVIDER and its companion variables",
-    )?;
-    let client = config.shared().context("building the model client")?;
-
-    let runner_config = match RunnerConfig::from_env() {
-        Ok(config) => config,
-        Err(WorkerError::NoProxy) => {
-            return Err(anyhow!(
-                "AEGIS_EGRESS_PROXY is not set. Start `aegis guard serve --roe {}` \
-                 and export AEGIS_EGRESS_PROXY=127.0.0.1:8888 before running a mission.",
-                args.roe.display()
-            ));
-        }
-        Err(error) => return Err(error).context("reading the worker configuration"),
+    // One wiring for every front end: the guard, the proxy, the model and the
+    // sandbox are built by the session, so `mission run` can never enforce a
+    // different scope than `ui` or `mission chat`.
+    let config = SessionConfig {
+        roe: args.roe.clone(),
+        scope: args.scope.clone(),
+        mode: effective_mode(args.engagement_mode, args.lab),
+        target: args.target.clone(),
+        sandbox: args.sandbox.clone(),
+        audit_log: args.audit_log.clone(),
+        audit_key: args.audit_key.clone(),
+        engagement: args.engagement.clone(),
+        max_steps: args.max_steps,
+        approval_timeout: args.approval_timeout,
+        proxy_listen: "127.0.0.1:0".to_owned(),
+        llm_extraction: args.llm_extraction,
+        pubkey: args.pubkey.clone(),
     };
-    let runner = Runner::new(runner_config).context("building the restricted runner")?;
-
-    let memory: Arc<dyn MemoryStore> = match std::env::var("AEGIS_DATABASE_URL") {
-        Ok(url) if !url.trim().is_empty() => Arc::new(
-            PostgresStore::connect(&url)
-                .context("connecting to PostgreSQL (AEGIS_DATABASE_URL)")?,
-        ),
-        _ => Arc::new(InMemoryStore::new()),
-    };
-
-    let sanitizer = if args.llm_extraction {
-        Sanitizer::with_llm(client.clone())
-    } else {
-        Sanitizer::deterministic()
-    };
+    let session = Session::start(&config, None)?;
 
     let approver: Arc<dyn Approver> = if args.yes {
         eprintln!(
@@ -81,50 +53,17 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
         Arc::new(approver)
     };
 
-    let engagement = args
-        .engagement
-        .clone()
-        .unwrap_or_else(|| engine.engagement().to_owned());
+    println!("aegis mission — engagement \"{}\"", session.engagement);
+    println!("  target  : {}", session.target);
+    println!("  scope   : {}", session.scope_summary);
+    println!("  sandbox : {}", session.sandbox().describe());
+    println!("  proxy   : {}", session.proxy_description());
 
-    let mission_config = MissionConfig {
-        engagement: engagement.clone(),
-        target: args.target.clone(),
-        scope_summary: describe_scope(&summary),
-        max_steps: args.max_steps,
-        max_transport_errors: 3,
-    };
-
-    let mut mission = Mission::new(
-        mission_config,
-        Planner::new(client),
-        Arc::new(runner),
-        sanitizer,
-        memory,
-        Arc::new(GuardGate::new(engine)),
-        approver,
-    );
-
+    let mut mission = session.mission_with_approver(approver)?;
     let outcome = mission.run();
-    let meta = ReportMeta {
-        engagement: outcome.engagement.clone(),
-        target: outcome.target.clone(),
-        generated_at: now(),
-        roe_digest: format!("{} ({})", args.roe.display(), summary.domains.join(", ")),
-        steps: outcome.steps,
-        denials: outcome.denials,
-        unverified: outcome.unverified.clone(),
-    };
+    let (markdown_path, json_path) = session.write_reports(&outcome, &args.out)?;
 
-    let markdown = render_markdown(&meta, &outcome.findings);
-    let json = render_json(&meta, &outcome.findings).context("rendering the JSON report")?;
-    std::fs::create_dir_all(&args.out)
-        .with_context(|| format!("creating {}", args.out.display()))?;
-    let markdown_path = args.out.join(format!("{engagement}.md"));
-    let json_path = args.out.join(format!("{engagement}.json"));
-    write_file(&markdown_path, &markdown)?;
-    write_file(&json_path, &json)?;
-
-    println!("mission   : {engagement}");
+    println!("mission   : {}", outcome.engagement);
     println!("stopped   : {}", outcome.stop.as_str());
     println!("actions   : {}", outcome.steps);
     println!("refusals  : {}", outcome.denials);
@@ -136,8 +75,13 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_file(path: &Path, contents: &str) -> Result<()> {
-    std::fs::write(path, contents).with_context(|| format!("writing {}", path.display()))
+/// `--lab` wins over the default, and `--mode` wins over both when explicit.
+pub fn effective_mode(mode: crate::cli::ModeArg, lab: bool) -> aegis_core::EngagementMode {
+    if lab {
+        aegis_core::EngagementMode::Lab
+    } else {
+        mode.into()
+    }
 }
 
 /// Reads operator decisions from the terminal while the mission runs.

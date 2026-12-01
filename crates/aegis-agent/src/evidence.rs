@@ -95,7 +95,7 @@ impl EvidenceBundle {
                 headers: vec![
                     (
                         "user-agent".to_owned(),
-                        "aegis-worker/0.3 (+https://github.com/kadohack12/AEGIS)".to_owned(),
+                        "aegis-worker/0.5 (+https://github.com/kadohack12/AEGIS)".to_owned(),
                     ),
                     ("accept".to_owned(), "*/*".to_owned()),
                 ],
@@ -296,7 +296,7 @@ mod tests {
     fn the_replay_command_is_runnable() {
         let command = bundle("allow").replay_command();
         assert!(command.starts_with("curl -sS -i -X GET 'http://acme.test:80/login'"));
-        assert!(command.contains("-H 'user-agent: aegis-worker/0.3"));
+        assert!(command.contains("-H 'user-agent: aegis-worker/0.5"));
     }
 
     #[test]

@@ -39,6 +39,8 @@ pub enum Role {
     System,
     User,
     Assistant,
+    /// The result of a tool call, addressed back to the model.
+    Tool,
 }
 
 impl Role {
@@ -48,7 +50,65 @@ impl Role {
             Self::System => "system",
             Self::User => "user",
             Self::Assistant => "assistant",
+            Self::Tool => "tool",
         }
+    }
+}
+
+/// One tool the model may call, described the way both providers expect.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolSpec {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema of the arguments object.
+    pub parameters: serde_json::Value,
+}
+
+impl ToolSpec {
+    #[must_use]
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            description: description.into(),
+            parameters,
+        }
+    }
+}
+
+/// A tool invocation requested by the model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    /// Raw JSON arguments, exactly as the provider sent them.
+    pub arguments: String,
+}
+
+impl ToolCall {
+    #[must_use]
+    pub fn new(
+        id: impl Into<String>,
+        name: impl Into<String>,
+        arguments: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    /// Parsed arguments, or an empty object when the model sent none.
+    pub fn arguments_json(&self) -> Result<serde_json::Value, LlmError> {
+        if self.arguments.trim().is_empty() {
+            return Ok(serde_json::Value::Object(serde_json::Map::new()));
+        }
+        serde_json::from_str(&self.arguments)
+            .map_err(|error| LlmError::Decode(format!("tool `{}` arguments: {error}", self.name)))
     }
 }
 
@@ -57,31 +117,63 @@ impl Role {
 pub struct ChatMessage {
     pub role: Role,
     pub content: String,
+    /// Set on an assistant turn that asks for tools.
+    pub tool_calls: Vec<ToolCall>,
+    /// Set on a [`Role::Tool`] turn: which call it answers.
+    pub tool_call_id: Option<String>,
 }
 
 impl ChatMessage {
     #[must_use]
     pub fn system(content: impl Into<String>) -> Self {
-        Self {
-            role: Role::System,
-            content: content.into(),
-        }
+        Self::plain(Role::System, content)
     }
 
     #[must_use]
     pub fn user(content: impl Into<String>) -> Self {
-        Self {
-            role: Role::User,
-            content: content.into(),
-        }
+        Self::plain(Role::User, content)
     }
 
     #[must_use]
     pub fn assistant(content: impl Into<String>) -> Self {
+        Self::plain(Role::Assistant, content)
+    }
+
+    fn plain(role: Role, content: impl Into<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    /// An assistant turn that both says something and asks for tools.
+    #[must_use]
+    pub fn assistant_with_tools(content: impl Into<String>, tool_calls: Vec<ToolCall>) -> Self {
         Self {
             role: Role::Assistant,
             content: content.into(),
+            tool_calls,
+            tool_call_id: None,
         }
+    }
+
+    /// The answer to one tool call.
+    #[must_use]
+    pub fn tool(call_id: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: Role::Tool,
+            content: content.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call_id.into()),
+        }
+    }
+
+    /// True when this turn asks for at least one tool.
+    #[must_use]
+    pub fn wants_tools(&self) -> bool {
+        !self.tool_calls.is_empty()
     }
 }
 
@@ -94,6 +186,8 @@ pub struct LlmRequest {
     /// Ask the provider for a JSON object when it supports it. Anthropic has no
     /// such switch, so callers must also state the schema in the prompt.
     pub json: bool,
+    /// Tools the model may call. Empty means "answer in prose".
+    pub tools: Vec<ToolSpec>,
 }
 
 impl LlmRequest {
@@ -104,7 +198,14 @@ impl LlmRequest {
             max_tokens: DEFAULT_MAX_TOKENS,
             temperature: 0.2,
             json: false,
+            tools: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_tools(mut self, tools: Vec<ToolSpec>) -> Self {
+        self.tools = tools;
+        self
     }
 
     #[must_use]
@@ -133,6 +234,26 @@ pub struct LlmResponse {
     pub content: String,
     pub model: String,
     pub usage: Option<TokenUsage>,
+    /// Tool calls the model asked for, in order.
+    pub tool_calls: Vec<ToolCall>,
+}
+
+impl LlmResponse {
+    /// A response with text and no tool call.
+    #[must_use]
+    pub fn text(content: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            model: model.into(),
+            usage: None,
+            tool_calls: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn wants_tools(&self) -> bool {
+        !self.tool_calls.is_empty()
+    }
 }
 
 /// Everything that can go wrong before the planner sees an answer.
@@ -394,14 +515,54 @@ pub(crate) fn mock_from_script(script: Option<&str>) -> Result<MockLlmClient, Ll
         })?,
         None => script.to_owned(),
     };
-    let replies: Vec<String> =
+    // An entry is either a string (a plain answer) or an object with
+    // `content` and/or `tool_calls`, so a CI run can exercise the tool path
+    // without a provider.
+    let entries: Vec<serde_json::Value> =
         serde_json::from_str(&raw).map_err(|error| LlmError::InvalidEnv {
             name: "AEGIS_LLM_MOCK_SCRIPT",
-            reason: format!("expected a JSON array of strings: {error}"),
+            reason: format!("expected a JSON array: {error}"),
         })?;
-    Ok(MockLlmClient::from_script(
-        replies.into_iter().map(MockReply::text),
-    ))
+    let mut replies = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.into_iter().enumerate() {
+        match entry {
+            serde_json::Value::String(content) => replies.push(MockReply::text(content)),
+            serde_json::Value::Object(mut object) => {
+                let content = object
+                    .remove("content")
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let calls = object
+                    .remove("tool_calls")
+                    .and_then(|value| value.as_array().cloned())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, call)| {
+                        let id = call["id"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("call_{index}_{position}"));
+                        let name = call["name"].as_str().unwrap_or_default().to_owned();
+                        let arguments = match &call["arguments"] {
+                            serde_json::Value::String(raw) => raw.clone(),
+                            serde_json::Value::Null => String::new(),
+                            other => other.to_string(),
+                        };
+                        ToolCall::new(id, name, arguments)
+                    })
+                    .collect::<Vec<_>>();
+                replies.push(MockReply::say_and_call(content, calls));
+            }
+            other => {
+                return Err(LlmError::InvalidEnv {
+                    name: "AEGIS_LLM_MOCK_SCRIPT",
+                    reason: format!("entry {index} is neither a string nor an object: {other}"),
+                })
+            }
+        }
+    }
+    Ok(MockLlmClient::from_script(replies))
 }
 
 /// Provider error bodies are echoed back, so keep them short and on one line.

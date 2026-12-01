@@ -54,9 +54,19 @@ services:
     build:
       context: .
       dockerfile: docker/worker.Dockerfile
-    # No ports, no volumes, no capabilities. The only reachable peer is `guard`,
-    # and every HTTP(S) client in the image is pointed at the proxy.
+    # No volumes, no capabilities. The only reachable peer is `guard`, and every
+    # HTTP(S) client in the image is pointed at the proxy. The container runs
+    # `aegis worker serve`: it executes one argv vector per HTTP request, from
+    # the orchestrator, and nothing else.
+    #
+    # The API is not published on the host on purpose. To drive it from a
+    # host-side orchestrator, either run `aegis worker serve` locally, or add
+    #   ports: ["127.0.0.1:8789:8789"]
+    # and export AEGIS_SANDBOX_URL=http://127.0.0.1:8789 plus the token below.
     environment:
+      # Set it yourself in a .env file; without it the worker generates one and
+      # prints it in `docker compose logs worker`.
+      AEGIS_SANDBOX_TOKEN: ${AEGIS_SANDBOX_TOKEN:-}
       HTTP_PROXY: http://guard:8888
       HTTPS_PROXY: http://guard:8888
       ALL_PROXY: socks5h://guard:1080

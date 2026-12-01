@@ -182,7 +182,7 @@ impl Runner {
             .proxy(Some(proxy))
             .timeout_global(Some(config.timeout))
             .http_status_as_error(false)
-            .user_agent("aegis-worker/0.3 (+https://github.com/kadohack12/AEGIS)")
+            .user_agent("aegis-worker/0.5 (+https://github.com/kadohack12/AEGIS)")
             .build()
             .new_agent();
         Ok(Self { config, agent })
@@ -374,7 +374,7 @@ mod tests {
         assert!(capture
             .inner_request
             .to_ascii_lowercase()
-            .contains("user-agent: aegis-worker/0.3"));
+            .contains("user-agent: aegis-worker/0.5"));
     }
 
     #[test]

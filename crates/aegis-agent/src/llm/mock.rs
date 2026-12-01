@@ -7,12 +7,13 @@
 use std::collections::VecDeque;
 use std::sync::Mutex;
 
-use super::{LlmClient, LlmError, LlmRequest, LlmResponse};
+use super::{LlmClient, LlmError, LlmRequest, LlmResponse, ToolCall};
 
 /// One canned answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MockReply {
     pub content: String,
+    pub tool_calls: Vec<ToolCall>,
 }
 
 impl MockReply {
@@ -20,6 +21,28 @@ impl MockReply {
     pub fn text(content: impl Into<String>) -> Self {
         Self {
             content: content.into(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    /// A reply that asks for one or more tools.
+    #[must_use]
+    pub fn tools(calls: impl IntoIterator<Item = ToolCall>) -> Self {
+        Self {
+            content: String::new(),
+            tool_calls: calls.into_iter().collect(),
+        }
+    }
+
+    /// A reply that says something *and* asks for tools.
+    #[must_use]
+    pub fn say_and_call(
+        content: impl Into<String>,
+        calls: impl IntoIterator<Item = ToolCall>,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            tool_calls: calls.into_iter().collect(),
         }
     }
 
@@ -91,6 +114,7 @@ impl LlmClient for MockLlmClient {
             content: reply.content,
             model: self.model.clone(),
             usage: None,
+            tool_calls: reply.tool_calls,
         })
     }
 

@@ -1,0 +1,36 @@
+# Copy to ~/.config/aegis/config.toml (or pass --config FILE).
+#
+# Precedence: an exported variable wins over this file, which wins over nothing.
+# Nothing here is required: AEGIS_LLM_PROVIDER + AEGIS_LLM_MODEL + a key are
+# enough. This file exists so you do not have to export them every time.
+
+[llm]
+# openai | openrouter | ollama | anthropic | groq | mock
+provider = "groq"
+model = "llama-3.3-70b-versatile"
+
+# Prefer api_key_env: the key stays in your shell or secret manager, never in a
+# file that might be committed. api_key = "..." also works.
+api_key_env = "GROQ_API"
+
+# Only needed for a self-hosted or OpenAI-compatible endpoint (Ollama, vLLM).
+# base_url = "http://127.0.0.1:11434/v1"
+
+# The agent needs room for a tool call plus a sentence of reasoning.
+max_tokens = 4096
+temperature = 0.2
+timeout_secs = 120
+
+[defaults]
+# strict | pentest | lab — only used when no --mode is given.
+mode = "pentest"
+max_steps = 20
+listen = "127.0.0.1:8788"
+audit_log = "aegis-audit.jsonl"
+approval_timeout = 300
+
+[sandbox]
+# Without a URL, worker_shell / worker_read_file / worker_write_file are not
+# offered to the model at all. Start one with `aegis worker serve`.
+url = "http://127.0.0.1:8789"
+token_env = "AEGIS_SANDBOX_TOKEN"

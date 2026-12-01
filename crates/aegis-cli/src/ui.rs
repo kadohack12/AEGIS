@@ -206,7 +206,10 @@ pub fn run(args: &UiArgs) -> anyhow::Result<std::process::ExitCode> {
 
     let config = SessionConfig {
         roe: args.roe.clone(),
+        scope: args.scope.clone(),
+        mode: crate::mission::effective_mode(args.mode, args.lab),
         target: args.target.clone(),
+        sandbox: args.sandbox.clone(),
         audit_log: args.audit_log.clone(),
         audit_key: args.audit_key.clone(),
         engagement: args.engagement.clone(),
@@ -224,10 +227,7 @@ pub fn run(args: &UiArgs) -> anyhow::Result<std::process::ExitCode> {
         .build()?;
 
     runtime.block_on(async move {
-        let listener = tokio::net::TcpListener::bind(listen)
-            .await
-            .map_err(|error| anyhow::anyhow!("cannot bind the console on {listen}: {error}"))?;
-        let bound = listener.local_addr()?;
+        let (listener, bound) = bind_console(listen).await?;
 
         let app = Arc::new(App {
             token,
@@ -251,15 +251,45 @@ pub fn run(args: &UiArgs) -> anyhow::Result<std::process::ExitCode> {
     })
 }
 
+/// Binds the console, moving to the next port when the default one is busy.
+///
+/// A refused start because "8788 is in use" is the kind of detail that makes an
+/// operator give up; nine attempts cost nothing and the chosen URL is printed.
+async fn bind_console(listen: SocketAddr) -> anyhow::Result<(tokio::net::TcpListener, SocketAddr)> {
+    match tokio::net::TcpListener::bind(listen).await {
+        Ok(listener) => {
+            let bound = listener.local_addr()?;
+            Ok((listener, bound))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse && listen.port() != 0 => {
+            for offset in 1..=9u16 {
+                let Some(port) = listen.port().checked_add(offset) else {
+                    break;
+                };
+                let candidate = SocketAddr::new(listen.ip(), port);
+                if let Ok(listener) = tokio::net::TcpListener::bind(candidate).await {
+                    let bound = listener.local_addr()?;
+                    eprintln!("port {} is busy, using {bound} instead", listen.port());
+                    return Ok((listener, bound));
+                }
+            }
+            Err(anyhow::anyhow!(
+                "cannot bind the console on {listen} (and the next 9 ports are busy): {error}"
+            ))
+        }
+        Err(error) => Err(anyhow::anyhow!(
+            "cannot bind the console on {listen}: {error}"
+        )),
+    }
+}
+
 fn banner(app: &App, listen: SocketAddr) {
     eprintln!("aegis ui — engagement \"{}\"", app.session.engagement);
     eprintln!("  target  : {}", app.session.target);
     eprintln!("  console : http://{listen}/auth?token={}", app.token);
     eprintln!("  token   : {}  (required on every API call)", app.token);
-    eprintln!(
-        "  proxy   : {} (in-process; every worker request goes through it)",
-        app.session.proxy_addr
-    );
+    eprintln!("  proxy   : {}", app.session.proxy_description());
+    eprintln!("  sandbox : {}", app.session.sandbox().describe());
     eprintln!(
         "  audit   : {}",
         if app.session.proxy.audit().is_signed() {

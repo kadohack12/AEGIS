@@ -14,6 +14,79 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   cancelled macOS job (exhausted runner quota) used to skip the upload of the
   Linux archive that had built and passed its smoke test.
 
+## [0.5.0] - 2026-12-01
+
+An audit run against a real target exposed four things that made AEGIS unusable
+outside a demo: a RoE file had to be written before the first request, the agent
+guessed `https://host/` instead of using the port it was given, it could describe
+an attack but never run one, and a closed port ended the run. This release fixes
+all four without moving the guard.
+
+### Added
+
+- `aegis lab` and `aegis hunt`: a console on a target you own, or on a
+  bug-bounty scope, with no RoE file to write. `aegis-core::mode` synthesises an
+  engagement — `strict`, `pentest` or `lab` — that is then compiled and enforced
+  by the same `PolicyEngine`. `lab` allows private ranges, `hunt` does not, and
+  `strict`/`pentest` refuse a target in `10.0.0.0/8` before anything is sent.
+- `--mode`, `--scope` and `--sandbox` on `mission`, `mission chat` and `ui`;
+  `--roe` is now optional.
+- `aegis worker serve`: the worker side as a process. It accepts an **argv
+  vector** — never a shell — runs it with `std::process::Command` in one
+  workspace directory, under a timeout, with the output capped per stream, and
+  requires a bearer token. Shells and launchers (`sh`, `bash`, `env`, `xargs`,
+  `sudo`, …) are refused by name even if the orchestrator asks for them, and
+  `/workspace` is the only writable root.
+- `aegis-agent::sandbox`: `Sandbox` trait, `HttpSandbox` client and `NoSandbox`.
+  Without `AEGIS_SANDBOX_URL` the shell tools are not offered to the model at
+  all, so there is no half-configured path.
+- `aegis-core::shell`: `analyse_command(argv)` — an allow-list of programs, no
+  metacharacters, no shell, and every URL, `host:port` and `-p` port extracted
+  and checked against the compiled scope. `PolicyEngine::assess_command` applies
+  the same tier table as `assess`, so a command and an equivalent `Action` can
+  never disagree.
+- Tool calling in the model clients: `ToolSpec`, `ToolCall` and `Role::Tool` for
+  OpenAI-compatible endpoints and Anthropic (`tool_use` / `tool_result` blocks).
+  `AEGIS_LLM_MOCK_SCRIPT` now accepts `{"content": …, "tool_calls": […]}` so CI
+  exercises the tool path with no provider.
+- `aegis-agent::tools`: the five tools the agent may request — `http_request`,
+  `worker_shell`, `worker_read_file`, `worker_write_file`, `record_finding`.
+- `~/.config/aegis/config.toml` and a `.env` reader (`aegis-cli::config`): a
+  model, defaults and a sandbox URL in one file. An exported variable always
+  wins; a key is never printed; an unknown key is a parse error, not a silent
+  typo. `aegis doctor` reports what was loaded and what is missing.
+- Live UX: `Thinking`, `ToolCall`, `ToolResult` and `TargetError` events reach
+  the terminal chat and the web console, so a model turn is visible instead of
+  a frozen screen.
+
+### Changed
+
+- **The agent is conversational.** Instead of one JSON object per turn, the
+  model gets the target, the scope, the tools and its own history, and answers
+  with tool calls or prose. Prose with no tool call ends the run. Tool results,
+  including refusals, are fed back, so a blocked action becomes a pivot rather
+  than a stop.
+- **The operator's target is probed first**, with the exact scheme, host and
+  port that were typed, before the model is asked anything.
+- **A transport failure is an observation, not a stop.** `TooManyErrors` is
+  gone: a refused connection, a timeout or a TLS error is recorded and passed to
+  the model, which is expected to try something else.
+- `record_finding` attaches to the last response the agent actually received and
+  its severity is re-derived from the evidence text; a claim of `critical` does
+  not make a finding critical.
+- `mission run` now builds its session through `Session`, like `ui` and
+  `mission chat`, so the three front ends cannot wire the scope differently.
+- The console moves to the next free port when the default one is busy, and
+  prints the URL it actually bound.
+- `docker/worker.Dockerfile` ships the `aegis` binary and runs
+  `aegis worker serve` instead of `sleep infinity`.
+
+### Fixed
+
+- A `.env` or config value can no longer shadow an explicitly exported variable.
+- The worker refuses an absolute path outside `/workspace` instead of silently
+  remapping it.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

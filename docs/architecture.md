@@ -168,28 +168,48 @@ request through the proxy is answered.
 | Client sends a chunked request body | not forwarded (unsupported transfer encoding) |
 | More than 256 concurrent connections | `deny`, `too_many_connections`, 503 |
 
-## The agent layer (v0.3)
+## The agent layer (v0.5)
 
 `aegis-agent` reasons; it never touches the network and never spawns a process.
 
 ```text
-llm ──▶ planner ──▶ Action ──▶ gate ──▶ approver ──▶ executor (worker)
-                                   │                       │
-                                   ▼                       ▼
-                                 memory ◀── graph ◀── sanitizer ◀── ToolOutput
+llm ──▶ agent loop ──▶ tool call ──▶ gate ──▶ approver ──▶ sandbox ──▶ worker
+             ▲                         │                        │
+             │                         ▼                        ▼
+             └── ToolResult ◀── sanitizer ◀──────────── ToolOutput
                                    │
                                    ▼
-                                evidence ──▶ report
+                                graph ──▶ evidence ──▶ report
 ```
+
+The model is given the target, the scope, the tool catalogue and its own
+history, and answers with tool calls or prose. A tool call is a request: it goes
+through the same gate and the same approver as any other action, and its result
+— or the guard's refusal — is returned to the model as text. Nothing the model
+says can skip that path.
+
+| Surface | Where it runs |
+| --- | --- |
+| `http_request` | `aegis-agent::worker`, through `AEGIS_EGRESS_PROXY` |
+| `worker_shell`, `worker_read_file`, `worker_write_file` | `aegis-agent::sandbox`, over HTTP to `aegis worker serve` |
+| `record_finding` | in-process, attaches to the last response actually received |
+
+`aegis worker serve` executes one argv vector per request with
+`std::process::Command` — no shell, no metacharacters, an allow-list of
+programs, one workspace directory, a timeout and a per-stream output cap. It
+refuses shells and launchers by name even when the orchestrator asks for them,
+so a bug in the gate cannot become a shell on the worker.
 
 | Module | Responsibility | Deliberately unable to |
 | --- | --- | --- |
 | `llm` | one chat interface over OpenAI, OpenRouter, Ollama, vLLM and Anthropic; credentials from the environment only | read a key from a file, log a key |
 | `sanitizer` | turn untrusted output into typed facts; defang instruction-like spans | run a tool, decide an action |
 | `graph` | hold what was observed, anchored to an asset | accept a fact with no anchor |
-| `planner` | pick exactly one action, per-role whitelist, loop detection | emit free-form commands |
+| `tools` | the catalogue the model may ask for, with JSON schemas | add a tool the guard does not know |
+| `config` | read a model, defaults and a sandbox URL from a file | override an exported variable, print a key |
 | `memory` | persist graph, findings, actions (in-memory or PostgreSQL + pgvector) | store an unverified finding |
 | `worker` | execute HTTP-shaped actions through the proxy | use `docker.sock`, `sh -c`, the filesystem, or a direct route |
+| `sandbox` | send one argv vector to `aegis worker serve` and read the result | interpret a shell, widen the scope, run without a token |
 | `hitl` | block on a human for Tier 2/3 | default to approval |
 | `evidence` | prove a finding is replayable | trust model text for a hash |
 | `mission` | run the loop in a fixed order | skip the gate or the approver |

@@ -1,5 +1,15 @@
 [
-  "{\"kind\":\"http-request\",\"target\":\"http://127.0.0.1:8080/\",\"method\":\"GET\",\"intensity\":null,\"destructive\":false,\"rationale\":\"read the landing page\"}",
-  "{\"kind\":\"http-request\",\"target\":\"http://127.0.0.1:8080/files\",\"method\":\"GET\",\"intensity\":null,\"destructive\":false,\"rationale\":\"follow the listing\"}",
-  "{\"kind\":\"http-request\",\"target\":\"http://127.0.0.1:8080/files\",\"method\":\"HEAD\",\"intensity\":null,\"destructive\":false,\"rationale\":\"confirm the file is still there\"}"
+  {
+    "content": "the landing page is a directory listing; following the link",
+    "tool_calls": [
+      {
+        "id": "call_1",
+        "name": "http_request",
+        "arguments": "{\"target\":\"http://127.0.0.1:8080/files\",\"method\":\"GET\",\"rationale\":\"follow the listing\"}"
+      }
+    ]
+  },
+  {
+    "content": "done: a directory listing and a passwd-style file, both replayable"
+  }
 ]

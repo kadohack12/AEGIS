@@ -5,16 +5,31 @@ use clap::Parser;
 mod chat;
 mod cli;
 mod commands;
+mod config;
 mod mission;
 mod session;
 mod tui;
 mod ui;
+mod worker_server;
 
-use cli::{Cli, Command, MissionMode};
+use cli::{Cli, Command, MissionMode, WorkerCommand};
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     init_tracing(cli.verbose);
+
+    // `.env`, then `~/.config/aegis/config.toml`; exported variables win. A
+    // broken config file is reported, never silently ignored.
+    let loaded = match config::load(cli.config.as_deref()) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if cli.verbose > 0 {
+        eprintln!("config: {}", loaded.describe());
+    }
 
     let outcome = match &cli.command {
         Command::Roe(command) => commands::roe(command),
@@ -26,8 +41,29 @@ fn main() -> ExitCode {
             MissionMode::Chat => chat::run(args),
         },
         Command::Ui(args) => ui::run(args),
+        Command::Lab(args) => {
+            let mut args = args.clone();
+            args.lab = true;
+            ui::run(&args)
+        }
+        Command::Hunt(args) => {
+            if args.scope.is_none() && args.target.is_none() {
+                eprintln!("error: `aegis hunt` needs --scope \"*.example.com\" or --target");
+                return ExitCode::FAILURE;
+            }
+            ui::run(args)
+        }
+        Command::Worker(WorkerCommand::Serve(args)) => {
+            worker_server::run(worker_server::ServeOptions {
+                listen: args.listen.clone(),
+                token: args.token.clone(),
+                workspace: args.workspace.clone(),
+                proxy: args.proxy.clone(),
+                max_output_bytes: args.max_output_bytes,
+            })
+        }
         Command::Tui { roe } => tui::run(roe),
-        Command::Doctor => commands::doctor(),
+        Command::Doctor => commands::doctor(&loaded),
     };
 
     match outcome {

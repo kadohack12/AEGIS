@@ -6,25 +6,34 @@ wrong, the code is the bug.
 
 ## Order of operations
 
+The agent is conversational: it is given a target, a scope summary, a set of
+tools and the history of what it already did. It answers either with prose (the
+run is over) or with tool calls. A tool call is a *request*, never an execution.
+
 ```text
-planner  ──proposal──▶  guard  ──decision──▶  human  ──approval──▶  worker
-                                                                      │
-                                                                      ▼
-report  ◀──evidence──  memory  ◀──facts──  sanitizer  ◀──────── tool output
+model ──tool call──▶ guard ──decision──▶ human ──approval──▶ sandbox ──argv──▶ worker
+  ▲                                                                              │
+  └──────────────────────── result, sanitized ───────────────────────────────────┘
 ```
 
-Nothing reorders these steps. Concretely, for every proposed action:
+Nothing reorders these steps. Concretely, for every tool call:
 
-1. **The model proposes.** It emits one JSON object, parsed into
-   `aegis_core::Action`. Free-form text, several actions in one reply, or an
-   unknown kind is rejected; the planner retries a bounded number of times.
-2. **The guard decides.** `aegis_guard::PolicyEngine::assess` checks the scope,
-   the port, the method and the tier. A refusal is final: the action is never
-   sent to the worker, and the reason is fed back to the planner.
+1. **The model asks.** `http_request`, `worker_shell`, `worker_read_file`,
+   `worker_write_file` or `record_finding`. Arguments that do not match the
+   tool's JSON schema are rejected and the model is told why, once per call.
+2. **The guard decides.** `http_request` becomes an `aegis_core::Action` and goes
+   through `PolicyEngine::assess`; `worker_shell` is parsed by
+   `aegis_core::shell::analyse_command` — no shell, no metacharacters, an
+   allow-list of programs, and every URL, `host:port` and `-p` port checked
+   against the same scope — then through `PolicyEngine::assess_command`. A
+   refusal is final: nothing reaches the sandbox, and the reason is returned to
+   the model as the tool's result.
 3. **A human decides, for Tier 2 and 3.** The mission blocks. Silence,
    a closed terminal or a timeout all mean *refuse*.
-4. **The worker executes.** Only through `AEGIS_EGRESS_PROXY`. A worker without
-   a proxy refuses to start, so there is no direct-egress path.
+4. **The sandbox executes.** `worker_shell` and the file tools go over HTTP to
+   `aegis worker serve`, which runs the argv vector with no shell, in one
+   directory, with a timeout and a capped output. `http_request` goes through
+   `AEGIS_EGRESS_PROXY`, and a worker without a proxy refuses to start.
 5. **The sanitizer reads the output.** It is truncated, control characters are
    stripped, wrapper tags escaped, instruction-like spans neutralised, and the
    result reduced to typed facts (hosts, services, endpoints, technologies,
@@ -54,15 +63,29 @@ compromise of either one does not grant the other any capability.
 The mission stops on the first of:
 
 - the step budget (`--max-steps`, default 12);
-- the loop detector (`LoopDetector` in `aegis-core`), when the same action
-  signature repeats too often;
-- three consecutive transport failures;
+- the loop detector, when the same tool call repeats too often;
 - the operator answering `abort`;
-- a model that cannot produce a valid proposal after its retries.
+- the model answering with prose and no tool call — that is the agent saying it
+  is done;
+- the model erroring twice in a row (a bad key, an unreachable endpoint).
 
 Every stop is named in the report (`stopped: max_steps`, `loop_broken`,
-`too_many_errors`, `aborted`, `invalid_proposals`, `model_error`), because a
-mission that ends without saying why is not auditable.
+`aborted`, `finished`, `model_error`), because a mission that ends without saying
+why is not auditable.
+
+**A transport failure is not a stop.** A refused connection, a timeout or a TLS
+error on a target is what a closed port looks like; it is recorded as an
+observation and fed back to the model, which is expected to pivot. Ending the run
+there — as 0.4 did after three of them — made a scan of a host with one open port
+out of five look like a broken tool.
+
+## The first action
+
+Before the model is asked anything, the session sends one `GET` to the target the
+operator typed, with the exact scheme, host and port. That request goes through
+the guard like any other. It exists because a model that starts from "audit this
+host" will guess `https://host/` and burn a step on a port that was never open;
+the operator already said which port they meant.
 
 ## Roles and handoffs
 
@@ -85,7 +108,7 @@ Handoffs are deterministic, not model-driven:
 
 | Variable | Purpose |
 | --- | --- |
-| `AEGIS_EGRESS_PROXY` | `host:port` of the guard proxy. **Required.** |
+| `AEGIS_EGRESS_PROXY` | `host:port` of an **external** guard proxy. Unset, the mission starts its own in-process proxy; set, that process is the chokepoint and its audit trail is the one to archive |
 | `AEGIS_WORKER_TIMEOUT_SECS` | per-action timeout, 1–600, default 30 |
 | `AEGIS_WORKER_MAX_OUTPUT_BYTES` | worker output cap, 1 KiB–256 KiB |
 | `AEGIS_LLM_PROVIDER` | `openai`, `openrouter`, `ollama`, `anthropic`, `mock` |
@@ -93,19 +116,27 @@ Handoffs are deterministic, not model-driven:
 | `AEGIS_LLM_API_KEY` | key, environment only; never read from a file |
 | `AEGIS_LLM_BASE_URL` | override the endpoint (vLLM, a proxy, a gateway) |
 | `AEGIS_LLM_TIMEOUT_SECS`, `AEGIS_LLM_MAX_TOKENS` | request bounds |
-| `AEGIS_LLM_MOCK_SCRIPT` | for `mock`: a JSON array of replies, or `@file` |
+| `AEGIS_LLM_MOCK_SCRIPT` | for `mock`: a JSON array of replies, or `@file`. An entry is a string (prose) or `{"content": …, "tool_calls": […]}` |
+| `AEGIS_SANDBOX_URL` | `http://host:port` of `aegis worker serve`; unset disables the shell tools |
+| `AEGIS_SANDBOX_TOKEN` | bearer token the worker requires |
+| `AEGIS_SANDBOX_PROXY` | proxy the worker exports to every command it runs |
+| `AEGIS_CONFIG` | config file to load instead of `~/.config/aegis/config.toml` |
 | `AEGIS_DATABASE_URL` | PostgreSQL + pgvector DSN; in-memory store when unset |
 
 ## Command
 
 ```console
-aegis mission --roe ROE --target TARGET [--max-steps N] [--out DIR] [--yes]
-              [--approval-timeout SECS] [--llm-extraction]
+aegis mission --target TARGET [--mode strict|pentest|lab] [--sandbox URL]
+              [--max-steps N] [--out DIR] [--yes] [--approval-timeout SECS]
+aegis mission --roe ROE --target TARGET     # explicit engagement
 ```
 
 | Flag | Effect |
 | --- | --- |
-| `--roe` | the engagement that bounds every decision |
+| `--roe` | the engagement that bounds every decision; optional |
+| `--mode` | `strict`, `pentest` or `lab`; synthesises an engagement when there is no `--roe` |
+| `--scope` | in-scope pattern (`*.example.com`) instead of, or with, `--target` |
+| `--sandbox` | worker URL; without it the shell tools are not offered |
 | `--target` | the asset to start from; it must be inside the compiled scope |
 | `--max-steps` | hard budget on actions, default 12 |
 | `--out` | where the Markdown and JSON reports are written |

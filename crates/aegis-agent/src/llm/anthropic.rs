@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use ureq::Agent;
 
-use super::{snippet, LlmClient, LlmConfig, LlmError, LlmRequest, LlmResponse, Role, TokenUsage};
+use super::{
+    snippet, LlmClient, LlmConfig, LlmError, LlmRequest, LlmResponse, Role, TokenUsage, ToolCall,
+};
 
 const API_VERSION: &str = "2023-06-01";
 
@@ -64,7 +66,46 @@ fn request_body(model: &str, request: &LlmRequest, default_max_tokens: u32) -> S
             Role::System => system_parts.push(message.content.clone()),
             Role::User => messages.push(json!({ "role": "user", "content": message.content })),
             Role::Assistant => {
-                messages.push(json!({ "role": "assistant", "content": message.content }));
+                if message.tool_calls.is_empty() {
+                    messages.push(json!({ "role": "assistant", "content": message.content }));
+                } else {
+                    // A tool request is a list of content blocks, and the text
+                    // block is optional: sending an empty one is rejected.
+                    let mut blocks = Vec::new();
+                    if !message.content.trim().is_empty() {
+                        blocks.push(json!({ "type": "text", "text": message.content }));
+                    }
+                    for call in &message.tool_calls {
+                        let input: Value = serde_json::from_str(&call.arguments)
+                            .unwrap_or_else(|_| json!({ "__raw": call.arguments }));
+                        blocks.push(json!({
+                            "type": "tool_use",
+                            "id": call.id,
+                            "name": call.name,
+                            "input": input,
+                        }));
+                    }
+                    messages.push(json!({ "role": "assistant", "content": blocks }));
+                }
+            }
+            Role::Tool => {
+                // Tool results travel as a user turn, one block per result.
+                let block = json!({
+                    "type": "tool_result",
+                    "tool_use_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "content": message.content,
+                });
+                match messages.last_mut() {
+                    Some(Value::Object(last))
+                        if last.get("role") == Some(&json!("user"))
+                            && last.get("content").is_some_and(Value::is_array) =>
+                    {
+                        if let Some(Value::Array(blocks)) = last.get_mut("content") {
+                            blocks.push(block);
+                        }
+                    }
+                    _ => messages.push(json!({ "role": "user", "content": [block] })),
+                }
             }
         }
     }
@@ -82,6 +123,20 @@ fn request_body(model: &str, request: &LlmRequest, default_max_tokens: u32) -> S
     if !system_parts.is_empty() {
         body["system"] = json!(system_parts.join("\n\n"));
     }
+    if !request.tools.is_empty() {
+        let tools: Vec<Value> = request
+            .tools
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.parameters,
+                })
+            })
+            .collect();
+        body["tools"] = json!(tools);
+    }
     body.to_string()
 }
 
@@ -98,7 +153,23 @@ fn parse_response(text: &str) -> Result<LlmResponse, LlmError> {
                 .join("")
         })
         .unwrap_or_default();
-    if content.trim().is_empty() {
+    let tool_calls: Vec<ToolCall> = value["content"]
+        .as_array()
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter(|block| block["type"] == json!("tool_use"))
+                .filter_map(|block| {
+                    Some(ToolCall {
+                        id: block["id"].as_str()?.to_owned(),
+                        name: block["name"].as_str()?.to_owned(),
+                        arguments: block["input"].to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if content.trim().is_empty() && tool_calls.is_empty() {
         return Err(LlmError::Empty);
     }
     let usage = value
@@ -112,6 +183,7 @@ fn parse_response(text: &str) -> Result<LlmResponse, LlmError> {
         content,
         model: value["model"].as_str().unwrap_or("unknown").to_owned(),
         usage,
+        tool_calls,
     })
 }
 
@@ -177,6 +249,58 @@ mod tests {
             "usage": { "input_tokens": 21, "output_tokens": 5 }
         })
         .to_string()
+    }
+
+    #[test]
+    fn tool_use_and_tool_results_use_content_blocks() {
+        let server = TestServer::start(Reply::json(
+            200,
+            json!({
+                "model": "claude-test",
+                "content": [
+                    { "type": "text", "text": "checking" },
+                    { "type": "tool_use", "id": "tu_1", "name": "worker_shell", "input": { "argv": ["curl", "http://a.test"] } }
+                ]
+            })
+            .to_string(),
+        ));
+        let client = AnthropicClient::from_config(&config_for(&server.url)).expect("client");
+        let request = LlmRequest::new(vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("go"),
+            ChatMessage::assistant_with_tools(
+                "checking",
+                vec![super::ToolCall::new(
+                    "tu_1",
+                    "worker_shell",
+                    "{\"argv\":[\"curl\"]}",
+                )],
+            ),
+            ChatMessage::tool("tu_1", "HTTP 200"),
+        ])
+        .with_tools(vec![super::super::ToolSpec::new(
+            "worker_shell",
+            "run",
+            json!({ "type": "object" }),
+        )]);
+        let response = client.complete(&request).expect("completion");
+        assert_eq!(response.content, "checking");
+        assert_eq!(response.tool_calls[0].id, "tu_1");
+        assert_eq!(response.tool_calls[0].name, "worker_shell");
+        assert_eq!(
+            response.tool_calls[0].arguments_json().expect("input")["argv"][0],
+            "curl"
+        );
+
+        let raw = server.request();
+        let body: Value =
+            serde_json::from_str(raw.split("\r\n\r\n").nth(1).expect("body")).expect("json");
+        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        assert_eq!(body["messages"][1]["content"][1]["type"], "tool_use");
+        // The tool result is folded into one user turn as a tool_result block.
+        assert_eq!(body["messages"][2]["role"], "user");
+        assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "tu_1");
     }
 
     #[test]

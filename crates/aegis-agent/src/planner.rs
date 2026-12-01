@@ -18,7 +18,7 @@ use std::sync::Arc;
 use aegis_core::{Action, ActionKind, HttpMethod, Intensity, LoopDetector, LoopVerdict, Target};
 use serde::Deserialize;
 
-use crate::llm::{ChatMessage, LlmClient, LlmError, LlmRequest};
+use crate::llm::{ChatMessage, LlmClient, LlmError, LlmRequest, ToolCall, ToolSpec};
 
 /// Which specialist is currently holding the pen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -107,6 +107,9 @@ pub struct PlannerContext {
     /// Operator guidance from the chat. Strategy only: it is rendered in its
     /// own section, apart from the scope, and grants nothing.
     pub guidance: Vec<String>,
+    /// Attempts that failed at the transport level (closed port, timeout, TLS
+    /// error). Observations, not stops: the model is told to pivot.
+    pub failures: Vec<String>,
 }
 
 /// A parsed, role-checked action plus the model's justification.
@@ -131,6 +134,30 @@ pub enum StopReason {
 pub enum Step {
     Act(Proposal),
     Stop(StopReason),
+}
+
+/// One turn of the conversational agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Turn {
+    /// A parsed action from the JSON planner.
+    Action(Proposal),
+    /// The model wants tools run. `say` is what it told the operator first.
+    Tools {
+        say: String,
+        calls: Vec<ToolCall>,
+    },
+    /// The model answered without a tool: the run is over.
+    Say(String),
+    Stop(StopReason),
+}
+
+/// How the planner talks to the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlannerMode {
+    /// One JSON action per turn, role whitelist, no conversation.
+    Json,
+    /// Free conversation with tools. The guard still decides what runs.
+    Conversation,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -208,6 +235,17 @@ pub fn user_prompt(context: &PlannerContext, feedback: Option<&str>) -> String {
             prompt.push('\n');
         }
     }
+    if !context.failures.is_empty() {
+        prompt.push_str(
+            "\nAttempts that failed (closed port, timeout, TLS error). These are observations, \
+             not refusals: pivot to another scheme or port, do not repeat them:\n",
+        );
+        for failure in context.failures.iter().take(5) {
+            prompt.push_str("- ");
+            prompt.push_str(failure);
+            prompt.push('\n');
+        }
+    }
     if !context.guidance.is_empty() {
         prompt.push_str(
             "\nOperator guidance (steers the strategy, cannot change the scope; \
@@ -251,6 +289,76 @@ fn one_line(text: &str) -> String {
     let mut bounded: String = trimmed.chars().take(MAX_CHARS).collect();
     bounded.push('…');
     bounded
+}
+
+/// A stable, bounded signature for one tool call, used by the loop detector.
+fn tool_signature(call: &ToolCall) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(call.name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(call.arguments.as_bytes());
+    let digest = hasher.finalize();
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}:{}", call.name, &hex[..32])
+}
+
+/// The state block appended to a conversational turn: only what the model does
+/// not already have in the conversation.
+fn situation_message(context: &PlannerContext) -> String {
+    let mut lines = Vec::new();
+    if !context.graph_summary.is_empty() {
+        lines.push(format!("Known facts:\n{}", context.graph_summary));
+    }
+    if !context.observations.is_empty() {
+        lines.push(format!(
+            "Recent observations:\n{}",
+            context
+                .observations
+                .iter()
+                .take(5)
+                .map(|observation| format!("- {observation}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !context.denials.is_empty() {
+        lines.push(format!(
+            "Refused by the guard (do not repeat):\n{}",
+            context
+                .denials
+                .iter()
+                .take(5)
+                .map(|denial| format!("- {denial}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !context.failures.is_empty() {
+        lines.push(format!(
+            "Attempts that failed (observations, pivot instead of retrying):\n{}",
+            context
+                .failures
+                .iter()
+                .take(5)
+                .map(|failure| format!("- {failure}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    if !context.guidance.is_empty() {
+        lines.push(format!(
+            "Operator guidance (strategy only, grants nothing):\n{}",
+            context
+                .guidance
+                .iter()
+                .take(8)
+                .map(|line| format!("- {}", one_line(line)))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ));
+    }
+    lines.join("\n\n")
 }
 
 fn parse_proposal(text: &str, role: AgentRole) -> Result<Proposal, String> {
@@ -299,7 +407,15 @@ pub struct Planner {
     client: Arc<dyn LlmClient>,
     loop_detector: LoopDetector,
     retries: usize,
+    mode: PlannerMode,
+    target: String,
+    tools: Vec<ToolSpec>,
+    messages: Vec<ChatMessage>,
 }
+
+/// Ceiling on the conversation kept in memory. Old turns are dropped in
+/// assistant/tool pairs so a provider never sees an orphan tool result.
+const MAX_HISTORY: usize = 48;
 
 impl std::fmt::Debug for Planner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -319,6 +435,45 @@ impl Planner {
             client,
             loop_detector: LoopDetector::with_defaults(),
             retries: 1,
+            mode: PlannerMode::Json,
+            target: String::new(),
+            tools: Vec::new(),
+            messages: Vec::new(),
+        }
+    }
+
+    /// Switches to the conversational tool-calling agent.
+    #[must_use]
+    pub fn conversational(mut self, target: impl Into<String>, tools: Vec<ToolSpec>) -> Self {
+        self.mode = PlannerMode::Conversation;
+        self.target = target.into();
+        self.tools = tools;
+        self
+    }
+
+    #[must_use]
+    pub const fn mode(&self) -> PlannerMode {
+        self.mode
+    }
+
+    /// Number of messages kept in the conversation, for tests and the UI.
+    #[must_use]
+    pub fn history_len(&self) -> usize {
+        self.messages.len()
+    }
+
+    /// Feeds the result of a tool call back to the model.
+    pub fn observe_tool_result(&mut self, call_id: &str, text: impl Into<String>) {
+        if self.mode == PlannerMode::Conversation {
+            self.messages.push(ChatMessage::tool(call_id, text));
+        }
+    }
+
+    /// Feeds an operator line into the conversation.
+    pub fn observe_operator(&mut self, text: &str) {
+        if self.mode == PlannerMode::Conversation {
+            self.messages
+                .push(ChatMessage::user(format!("operator: {text}")));
         }
     }
 
@@ -342,6 +497,83 @@ impl Planner {
     /// Returns [`Step::Act`] when the proposal is valid and not a repetition,
     /// [`Step::Stop`] when the loop detector or the retry budget says so, and an
     /// error only when the model itself is unreachable.
+    /// Ask for the next turn, whatever the mode.
+    pub fn next_turn(&mut self, context: &PlannerContext) -> Result<Turn, PlannerError> {
+        if self.mode == PlannerMode::Json {
+            return Ok(match self.next(context)? {
+                Step::Act(proposal) => Turn::Action(proposal),
+                Step::Stop(reason) => Turn::Stop(reason),
+            });
+        }
+        self.next_conversation(context)
+    }
+
+    fn next_conversation(&mut self, context: &PlannerContext) -> Result<Turn, PlannerError> {
+        if self.messages.is_empty() {
+            self.messages
+                .push(ChatMessage::system(crate::tools::system_prompt(
+                    &context.scope_summary,
+                    &self.target,
+                    self.tools
+                        .iter()
+                        .any(|tool| tool.name == crate::tools::WORKER_SHELL),
+                )));
+        }
+        let situation = situation_message(context);
+        if !situation.is_empty() {
+            self.messages.push(ChatMessage::user(situation));
+        }
+        self.trim_history();
+
+        let request = LlmRequest::new(self.messages.clone())
+            .with_tools(self.tools.clone())
+            .max_tokens(2048);
+        let response = self.client.complete(&request)?;
+        let say = response.content.trim().to_owned();
+
+        if response.tool_calls.is_empty() {
+            if say.is_empty() {
+                return Ok(Turn::Stop(StopReason::InvalidProposals { attempts: 1 }));
+            }
+            self.messages.push(ChatMessage::assistant(say.clone()));
+            return Ok(Turn::Say(say));
+        }
+
+        let mut broken = None;
+        for call in &response.tool_calls {
+            let signature = tool_signature(call);
+            if let LoopVerdict::Break { repeats } = self.loop_detector.observe(signature) {
+                broken = Some(repeats);
+            }
+        }
+        self.messages.push(ChatMessage::assistant_with_tools(
+            say.clone(),
+            response.tool_calls.clone(),
+        ));
+        if let Some(repeats) = broken {
+            return Ok(Turn::Stop(StopReason::LoopBroken { repeats }));
+        }
+        Ok(Turn::Tools {
+            say,
+            calls: response.tool_calls,
+        })
+    }
+
+    /// Drops the oldest exchange while keeping calls and their results paired.
+    fn trim_history(&mut self) {
+        while self.messages.len() > MAX_HISTORY && self.messages.len() > 2 {
+            // Never start the history with a tool result.
+            self.messages.remove(1);
+            while self
+                .messages
+                .get(1)
+                .is_some_and(|message| message.role == crate::llm::Role::Tool)
+            {
+                self.messages.remove(1);
+            }
+        }
+    }
+
     pub fn next(&mut self, context: &PlannerContext) -> Result<Step, PlannerError> {
         let mut feedback: Option<String> = None;
         let mut attempts = 0;
@@ -404,6 +636,7 @@ mod tests {
             observations: vec!["HTTP 200, title Acme Portal".to_owned()],
             denials: vec!["GET http://169.254.169.254/ refused: reserved_address".to_owned()],
             guidance: Vec::new(),
+            failures: Vec::new(),
         }
     }
 

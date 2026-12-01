@@ -99,6 +99,29 @@ pub enum MissionEvent {
     },
     /// A chat line, from the operator or from the agent.
     Chat { from: String, text: String },
+    /// The model is being asked for its next move. Shown as a spinner.
+    Thinking { label: String },
+    /// The agent asked for a tool.
+    ToolCall {
+        name: String,
+        summary: String,
+        rationale: String,
+    },
+    /// What the tool returned, or why it was refused.
+    ToolResult {
+        name: String,
+        ok: bool,
+        summary: String,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+    },
+    /// The target answered with an error. An observation, not a stop: the agent
+    /// is expected to pivot (closed 443, try 80).
+    TargetError {
+        action: String,
+        target: String,
+        error: String,
+    },
     /// The mission ended.
     Stopped {
         reason: String,
@@ -653,7 +676,11 @@ impl Inner {
                 self.state.steps = *steps;
                 self.state.denials = *denials;
             }
-            MissionEvent::Executed { .. }
+            MissionEvent::Thinking { .. }
+            | MissionEvent::ToolCall { .. }
+            | MissionEvent::ToolResult { .. }
+            | MissionEvent::TargetError { .. }
+            | MissionEvent::Executed { .. }
             | MissionEvent::Sanitized { .. }
             | MissionEvent::Error { .. } => {}
         }
