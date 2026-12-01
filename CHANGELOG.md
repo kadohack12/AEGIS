@@ -4,7 +4,17 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project adheres
 to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.5.0] - 2026-11-29
+## [Unreleased]
+
+### Changed
+
+- The release workflow no longer loses a whole release when one platform leg is
+  cancelled: `attach to the release` runs regardless, warns with the name of each
+  target that produced no archive, and fails only when nothing was built. A
+  cancelled macOS job (exhausted runner quota) used to skip the upload of the
+  Linux archive that had built and passed its smoke test.
+
+## [0.5.0] - 2026-12-01
 
 An audit run against a real target exposed four things that made AEGIS unusable
 outside a demo: a RoE file had to be written before the first request, the agent
@@ -76,16 +86,6 @@ all four without moving the guard.
 - A `.env` or config value can no longer shadow an explicitly exported variable.
 - The worker refuses an absolute path outside `/workspace` instead of silently
   remapping it.
-
-## [Unreleased]
-
-### Changed
-
-- The release workflow no longer loses a whole release when one platform leg is
-  cancelled: `attach to the release` runs regardless, warns with the name of each
-  target that produced no archive, and fails only when nothing was built. A
-  cancelled macOS job (exhausted runner quota) used to skip the upload of the
-  Linux archive that had built and passed its smoke test.
 
 ## [0.4.0] - 2026-11-29
 
