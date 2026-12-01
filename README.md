@@ -1,8 +1,6 @@
 <div align="center">
 
-# AEGIS
-
-**Autonomous security auditing, bounded by scope and authorization.**
+<img src="docs/assets/banner.jpg" alt="AEGIS — Autonomous security auditing, bounded by scope and authorization." width="720">
 
 [![CI](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml/badge.svg)](https://github.com/kadohack12/AEGIS/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
