@@ -286,10 +286,13 @@ aegis lab --target http://127.0.0.1:8080/
 aegis hunt --scope "*.example.com"          # bug-bounty scope, no RoE file
 ```
 
+<img src="docs/assets/console.png" alt="The AEGIS console: the planner's transcript on the left, the target graph and verified findings in the middle, the guard's own audit trail at the bottom, and the state chip reading waiting for you." width="900">
+
 The console binds loopback, serves its page from the binary (no CDN, no
-telemetry), and requires a token on every API call. A Tier 2/3 action waits for
-an explicit approve or deny, and silence is a refusal. See
-[docs/web-ui.md](docs/web-ui.md).
+telemetry — the icon comes from the same bytes), and requires a token on every
+API call. A Tier 2/3 action waits for an explicit approve or deny, and silence
+is a refusal. The shot above is the offline demo target: four requests, two
+verified findings, every replayable. See [docs/web-ui.md](docs/web-ui.md).
 
 ### Docker
 

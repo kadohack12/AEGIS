@@ -178,6 +178,17 @@ pub struct Finding {
 }
 
 impl Finding {
+    /// True when this is the same finding: same asset, same anomaly, same bytes.
+    ///
+    /// The evidence hash is the identity of a finding — a report that lists the
+    /// same proof twice reads as two problems.
+    #[must_use]
+    pub fn same_evidence(&self, other: &Finding) -> bool {
+        self.asset == other.asset
+            && self.title == other.title
+            && self.evidence.response.body_sha256 == other.evidence.response.body_sha256
+    }
+
     /// Verify the bundle, then convert to the stored form.
     pub fn to_record(&self, engagement: &str) -> Result<FindingRecord, EvidenceError> {
         self.evidence.verify()?;

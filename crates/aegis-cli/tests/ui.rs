@@ -580,6 +580,35 @@ fn chat_cannot_widen_the_scope_and_tier_two_waits_for_a_human() {
 }
 
 #[test]
+fn the_page_carries_its_own_icon() {
+    // A tab with a blank square is the first thing an operator closes. The icon
+    // is served from the binary, like every other asset: no CDN, no request out.
+    let scratch = Scratch::new("icon");
+    let target = start_target();
+    let script = write_script(&scratch, target.port());
+    let console = start_console(&scratch, &script, target.port());
+
+    let mut stream = connect(console.addr);
+    let head = format!(
+        "GET /favicon.ico HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
+         Authorization: Bearer {TOKEN}\r\n\r\n",
+        console.addr
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw[..raw.len().min(512)]).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("image/png"), "{text}");
+    assert!(
+        raw.windows(8).any(|window| window == b"\x89PNG\r\n\x1a\n"),
+        "the body is a PNG"
+    );
+}
+
+#[test]
 fn the_event_stream_starts_with_a_snapshot() {
     let scratch = Scratch::new("sse");
     let target = start_target();

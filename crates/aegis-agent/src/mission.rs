@@ -1058,6 +1058,16 @@ impl Mission {
             description: describe_finding(action, anomaly, observation),
             evidence: bundle.clone(),
         };
+        // The bootstrap request and the model's own first call land on the same
+        // URL often enough: the same anomaly proven by the same bytes is one
+        // finding, not two rows the operator has to read twice.
+        if self
+            .findings
+            .iter()
+            .any(|known| known.same_evidence(&finding))
+        {
+            return;
+        }
         match finding.to_record(&self.config.engagement) {
             Ok(record) => {
                 if let Err(error) = self.memory.save_finding(&record) {
@@ -1385,6 +1395,29 @@ mod tests {
         assert_eq!(executor.calls().len(), 2);
         assert_eq!(memory.actions().len(), 2);
         assert!(memory.graph("eng").is_some());
+    }
+
+    #[test]
+    fn the_same_proof_twice_is_one_finding() {
+        // The realistic shape: the bootstrap request and the model's first call
+        // both hit `/`, the target answers the same bytes, and the console
+        // listed the same evidence twice.
+        let listing = page(
+            "HTTP/1.1 200 OK\r\nServer: nginx/1.24\r\n\r\n<title>Index of /files</title>\
+             <a href=\"/files\">files</a>",
+        );
+        let (mut mission, memory, _executor) = mission(
+            vec![proposal("http://acme.test/"), proposal("http://acme.test/")],
+            vec![Ok(listing.clone()), Ok(listing)],
+            allow_all(),
+            Arc::new(ScriptedApprover::new([])),
+            2,
+        );
+
+        let outcome = mission.run();
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(memory.findings().len(), 1);
     }
 
     #[test]

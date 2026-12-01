@@ -59,6 +59,8 @@ work even while the mission thread is blocked on an approval.
 
 ## Web console
 
+<img src="assets/console.png" alt="The AEGIS console: planner transcript, target graph with endpoints, verified findings with replayable curl, and the guard's audit table." width="900">
+
 ```bash
 # No RoE file: `lab` synthesises one for a target on your own network.
 aegis lab --target http://127.0.0.1:8080/

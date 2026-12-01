@@ -31,6 +31,12 @@ untouched.
 - `Proxy::drain`, called before the report is built: a handler writes its audit
   record after the client has the bytes, so a mission that stopped on the spot
   could exit before that write and lose the last entry.
+- The console serves its own icon (`assets/favicon.png`, the shield at 64 px,
+  `include_bytes!`), so a tab is recognisable without a request leaving the
+  machine. Like every other route it needs the token or the cookie.
+- Branding in the docs: `docs/assets/banner.jpg`, `docs/assets/logo.jpg`, and a
+  real console capture (`docs/assets/console.png`) referenced by the README and
+  `docs/web-ui.md`.
 
 ### Fixed
 
@@ -40,6 +46,14 @@ untouched.
 - The banner also appeared while no approval was pending, during the model call.
   It is now hidden as soon as the request is resolved, and the state chip reads
   `agent thinking…` or `waiting for you`.
+- The console duplicated itself: a snapshot is the whole state at the moment it
+  is sent, but the page appended it to what was already on screen. A reconnect
+  — or any Pause/Resume/Abort button, which refreshes the session — painted a
+  second copy of the transcript and of every finding. The snapshot now repaints.
+- The same proof appeared twice: the bootstrap request and the model's own first
+  call hit the same URL, and the two identical observations became two findings
+  with the same evidence hash. Same asset, same anomaly, same bytes is one
+  finding.
 
 ### Changed
 

@@ -11,7 +11,6 @@ const state = {
   idle: false,
   guardRows: 0,
   denied: 0,
-  chat: [],
 };
 
 /* ---------- helpers ---------- */
@@ -322,8 +321,15 @@ function addGuardRow(line) {
   $("stat-issued").textContent = state.guardRows;
 }
 
+// The snapshot is the whole truth at the moment it is sent: a reconnected
+// stream, or a button that refreshes the session, repaints instead of stacking
+// a second copy of the transcript on top of the first.
 function applySnapshot(snapshot) {
   if (!snapshot) return;
+  clearThinking();
+  $("chat").replaceChildren();
+  $("findings").replaceChildren();
+
   if (snapshot.engagement) {
     $("engagement").textContent = `${snapshot.engagement} · ${snapshot.scope || ""}`;
   }
@@ -344,6 +350,7 @@ function applySnapshot(snapshot) {
   $("stat-services").textContent = snapshot.services || 0;
   $("stat-endpoints").textContent = snapshot.endpoints || 0;
   renderTree(snapshot.assets || []);
+  $("stat-findings").textContent = 0;
   for (const finding of snapshot.findings || []) addFinding(finding);
   for (const line of snapshot.chat || []) {
     push({ kind: line.from === "operator" ? "operator" : "agent", meta: line.from, text: line.text });
