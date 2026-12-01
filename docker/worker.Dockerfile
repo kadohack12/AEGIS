@@ -17,6 +17,9 @@ FROM debian:bookworm-slim
 
 ENV DEBIAN_FRONTEND=noninteractive
 
+# Only what Debian bookworm actually packages. The guard also accepts ffuf,
+# nuclei, httpx and nikto; none of them are in bookworm, so a derived image (or
+# a host worker) has to supply them. `nikto` is absent from bookworm entirely.
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       ca-certificates \
@@ -25,7 +28,6 @@ RUN apt-get update \
       gobuster \
       jq \
       nmap \
-      nikto \
       openssl \
       python3 \
       whatweb \
