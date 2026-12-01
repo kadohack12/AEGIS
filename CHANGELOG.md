@@ -6,6 +6,55 @@ to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+A run against `http://192.168.100.1/` with Ollama and `qwen2.5-coder:7b` — a
+local model, a real device, no demo — showed that the agent gave up after one
+sentence, that the console kept a stale approval banner, and that a target with
+an unparseable body left the graph at zero. This fixes all of it; the guard is
+untouched.
+
+### Added
+
+- `llm::inline`: a provider-agnostic rescue for models that put their tool call
+  in the prose instead of the `tool_calls` field. A bare JSON object and a
+  `<tool_call>…</tool_call>` block are both accepted, the matched span is
+  removed from the text, and the turn becomes a tool turn. Calls naming a tool
+  that is not offered stay prose. Without it a Qwen or Llama run through Ollama
+  never executed anything.
+- `MissionEvent::Idle` plus `MissionConfig::interactive`: the end of a turn is
+  now distinct from the end of a session. `mission chat`, `lab` and `hunt` keep
+  the history, the graph and the guard, publish `idle` and resume on the next
+  operator line; `mission run` still ends on a prose answer.
+- `sanitizer::request_facts`: the exchange itself feeds the graph. An
+  `http_request` that got a status line records its host, port and endpoint even
+  when the body is a JSON API, an image or an empty `204` the extractor cannot
+  read.
+- `Proxy::drain`, called before the report is built: a handler writes its audit
+  record after the client has the bytes, so a mission that stopped on the spot
+  could exit before that write and lose the last entry.
+- The console serves its own icon (`assets/favicon.png`, the shield at 64 px,
+  `include_bytes!`), so a tab is recognisable without a request leaving the
+  machine. Like every other route it needs the token or the cookie.
+- Branding in the docs: `docs/assets/banner.jpg`, `docs/assets/logo.jpg`, and a
+  real console capture (`docs/assets/console.png`) referenced by the README and
+  `docs/web-ui.md`.
+
+### Fixed
+
+- The approval banner could never disappear: the panels set `display`, which
+  beats the user-agent rule for `hidden`. The operator saw "tier 2 approval
+  required" for the rest of the session.
+- The banner also appeared while no approval was pending, during the model call.
+  It is now hidden as soon as the request is resolved, and the state chip reads
+  `agent thinking…` or `waiting for you`.
+- The console duplicated itself: a snapshot is the whole state at the moment it
+  is sent, but the page appended it to what was already on screen. A reconnect
+  — or any Pause/Resume/Abort button, which refreshes the session — painted a
+  second copy of the transcript and of every finding. The snapshot now repaints.
+- The same proof appeared twice: the bootstrap request and the model's own first
+  call hit the same URL, and the two identical observations became two findings
+  with the same evidence hash. Same asset, same anomaly, same bytes is one
+  finding.
+
 ### Changed
 
 - The release workflow no longer loses a whole release when one platform leg is

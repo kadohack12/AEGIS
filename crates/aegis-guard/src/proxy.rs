@@ -147,6 +147,26 @@ impl Proxy {
         }
     }
 
+    /// Waits until no handler is still running, and returns `false` on timeout.
+    ///
+    /// A handler writes its audit record *after* it has handed the last byte to
+    /// the client, because the record carries the byte counts. A mission that
+    /// stops right after its final answer can therefore exit before that write:
+    /// the report would be built from a trail missing the last entry, and the
+    /// signature check would disagree with the operator's screen. Draining
+    /// before the report closes that window. A connection kept open by the
+    /// client bounds the wait by `timeout`, never by the client.
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while self.active.load(Ordering::Acquire) > 0 {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// Serves HTTP forward proxying and `CONNECT` on `listener`, one thread per
     /// connection. Blocks forever.
     pub fn serve_http(self: Arc<Self>, listener: TcpListener) -> io::Result<()> {
@@ -858,6 +878,28 @@ authorization:
             Arc::new(PolicyEngine::from_roe(&roe).unwrap()),
             Arc::new(AuditLog::discard()),
         ))
+    }
+
+    #[test]
+    fn drain_waits_for_the_handler_that_is_still_writing_its_record() {
+        let proxy = proxy();
+        // The handler occupies its slot for the whole request, and writes its
+        // record just before releasing it: this is the window drain must close.
+        proxy.active.store(1, Ordering::Release);
+        let writer = {
+            let proxy = Arc::clone(&proxy);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(120));
+                proxy.active.fetch_sub(1, Ordering::AcqRel);
+            })
+        };
+
+        let started = Instant::now();
+        assert!(proxy.drain(Duration::from_secs(2)));
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        writer.join().expect("join");
+
+        assert!(proxy.drain(Duration::from_millis(50)));
     }
 
     #[test]

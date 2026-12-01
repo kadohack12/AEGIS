@@ -523,7 +523,20 @@ fn chat_cannot_widen_the_scope_and_tier_two_waits_for_a_human() {
     );
     assert_eq!(approved.status, 202);
 
-    // The mission ends on its step budget; the report is then served.
+    // The console keeps the session open after a prose answer, so the operator
+    // ends it explicitly; the report is then served.
+    let idle = wait_for(addr, "the end of a turn", |view| {
+        view["state"]["idle"] == true
+    });
+    assert!(idle["finished"] == false);
+    let abort = request(
+        addr,
+        "POST",
+        "/api/control",
+        &json_headers(),
+        Some(r#"{"action":"abort"}"#),
+    );
+    assert_eq!(abort.status, 202);
     wait_for(addr, "the end of the mission", |view| {
         view["finished"] == true
     });
@@ -563,6 +576,35 @@ fn chat_cannot_widen_the_scope_and_tier_two_waits_for_a_human() {
         verified.status.success(),
         "{}",
         String::from_utf8_lossy(&verified.stderr)
+    );
+}
+
+#[test]
+fn the_page_carries_its_own_icon() {
+    // A tab with a blank square is the first thing an operator closes. The icon
+    // is served from the binary, like every other asset: no CDN, no request out.
+    let scratch = Scratch::new("icon");
+    let target = start_target();
+    let script = write_script(&scratch, target.port());
+    let console = start_console(&scratch, &script, target.port());
+
+    let mut stream = connect(console.addr);
+    let head = format!(
+        "GET /favicon.ico HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\
+         Authorization: Bearer {TOKEN}\r\n\r\n",
+        console.addr
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let text = String::from_utf8_lossy(&raw[..raw.len().min(512)]).into_owned();
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("image/png"), "{text}");
+    assert!(
+        raw.windows(8).any(|window| window == b"\x89PNG\r\n\x1a\n"),
+        "the body is a PNG"
     );
 }
 

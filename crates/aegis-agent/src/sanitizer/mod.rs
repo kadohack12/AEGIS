@@ -287,6 +287,63 @@ impl Sanitizer {
     }
 }
 
+/// The facts the exchange itself proves, without reading the body.
+///
+/// Even when the target answers with something the extractor cannot parse (a
+/// JSON API, an image, an empty 204), the request that produced it is a fact:
+/// this host speaks HTTP on this port, and `GET /x` answered 200. Feeding it to
+/// the graph keeps the picture honest for a local model that never calls a
+/// dedicated tool, and it costs nothing.
+///
+/// Only an HTTP action that got a status line counts; a refused or timed-out
+/// request proves nothing about the service.
+#[must_use]
+pub fn request_facts(action: &aegis_core::Action, output: &ToolOutput) -> SanitizedObservation {
+    let Some(status) = output.status else {
+        return SanitizedObservation::default();
+    };
+    if action.kind != aegis_core::ActionKind::HttpRequest {
+        return SanitizedObservation::default();
+    }
+
+    let host = action.target.host.to_string();
+    let port = action.target.effective_port();
+    let method = action.method.unwrap_or(aegis_core::HttpMethod::Get);
+    let path = action.target.path.clone().unwrap_or_else(|| "/".to_owned());
+
+    let raw = RawExtraction {
+        summary: format!("HTTP {status}"),
+        hosts: vec![host.clone()],
+        services: vec![RawService {
+            host: host.clone(),
+            port,
+            protocol: "tcp".to_owned(),
+            service: Some(scheme_of(action).to_owned()),
+        }],
+        endpoints: vec![RawEndpoint {
+            host,
+            port: Some(port),
+            method: method.as_str().to_owned(),
+            path,
+            status: Some(status),
+        }],
+        technologies: Vec::new(),
+        anomalies: Vec::new(),
+    };
+    let mut rejected = Vec::new();
+    let mut observation = validate_extraction(&raw, &mut rejected);
+    observation.rejected = rejected;
+    observation
+}
+
+fn scheme_of(action: &aegis_core::Action) -> &'static str {
+    match action.target.scheme {
+        Some(aegis_core::Scheme::Https) => "https",
+        Some(aegis_core::Scheme::Http) => "http",
+        None => "http",
+    }
+}
+
 fn escape_attr(value: &str) -> String {
     value
         .chars()
@@ -320,6 +377,39 @@ mod tests {
         "<form action=\"/session\" method=\"post\"></form>",
         "</body></html>"
     );
+
+    #[test]
+    fn the_request_itself_feeds_the_graph_even_without_a_parseable_body() {
+        let action = aegis_core::Action::new(
+            aegis_core::ActionKind::HttpRequest,
+            aegis_core::Target::parse("http://192.168.100.1/").expect("target"),
+        )
+        .with_method(aegis_core::HttpMethod::Get);
+
+        // A JSON API: no status line, no link, nothing the heuristic can read.
+        let output = ToolOutput::new("http_request", "http://192.168.100.1/", r#"{"ok":true}"#)
+            .with_status(200);
+        let observation = request_facts(&action, &output);
+
+        assert_eq!(observation.hosts, vec!["192.168.100.1".to_owned()]);
+        assert_eq!(observation.services.len(), 1);
+        assert_eq!(observation.services[0].port, 80);
+        assert_eq!(observation.services[0].service.as_deref(), Some("http"));
+        assert_eq!(observation.endpoints.len(), 1);
+        assert_eq!(observation.endpoints[0].method, "GET");
+        assert_eq!(observation.endpoints[0].path, "/");
+        assert_eq!(observation.endpoints[0].status, Some(200));
+    }
+
+    #[test]
+    fn a_request_that_never_got_an_answer_proves_nothing() {
+        let action = aegis_core::Action::new(
+            aegis_core::ActionKind::HttpRequest,
+            aegis_core::Target::parse("https://acme.test/login").expect("target"),
+        );
+        let output = ToolOutput::new("http_request", "https://acme.test/login", "");
+        assert!(request_facts(&action, &output).hosts.is_empty());
+    }
 
     #[test]
     fn deterministic_extraction_keeps_facts_and_neutralises_injection() {

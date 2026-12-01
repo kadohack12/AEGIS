@@ -38,6 +38,7 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
         proxy_listen: "127.0.0.1:0".to_owned(),
         llm_extraction: args.llm_extraction,
         pubkey: args.pubkey.clone(),
+        interactive: false,
     };
     let session = Session::start(&config, None)?;
 

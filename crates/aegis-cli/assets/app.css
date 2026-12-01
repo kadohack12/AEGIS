@@ -18,6 +18,10 @@
 }
 
 * { box-sizing: border-box; }
+/* The panels below set `display` on elements the page hides with the `hidden`
+   attribute, and an author rule beats the user-agent one: without this the
+   approval banner would never leave the screen. */
+[hidden] { display: none !important; }
 
 html, body {
   margin: 0;
@@ -127,6 +131,8 @@ h2 { font-size: 12px; letter-spacing: 0.1em; text-transform: uppercase; color: v
   50% { box-shadow: 0 0 0 3px rgba(255, 200, 87, 0.10); }
 }
 .hitl-head { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.thinking { animation: pulse 1.4s ease-in-out infinite; }
+@keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
 .hitl-agent { color: var(--muted); font-family: var(--mono); font-size: 11.5px; }
 .hitl-cmd {
   display: block;

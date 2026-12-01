@@ -99,6 +99,12 @@ pub enum MissionEvent {
     },
     /// A chat line, from the operator or from the agent.
     Chat { from: String, text: String },
+    /// The agent finished a turn and is waiting for the operator.
+    ///
+    /// An interactive session keeps its history, its graph and its guard: the
+    /// next message the operator sends starts a new turn where the last one
+    /// stopped. Nothing in between can happen on its own.
+    Idle { message: String },
     /// The model is being asked for its next move. Shown as a spinner.
     Thinking { label: String },
     /// The agent asked for a tool.
@@ -216,6 +222,8 @@ pub struct MissionState {
     pub assets: Vec<crate::graph::AssetView>,
     pub findings: Vec<FindingView>,
     pub pending: Option<PendingApproval>,
+    /// True between a finished turn and the operator's next message.
+    pub idle: bool,
     pub chat: Vec<ChatLine>,
 }
 
@@ -330,6 +338,13 @@ impl Control {
     /// Guidance queued for the next planner turn.
     pub fn take_guidance(&self) -> Vec<String> {
         self.lock().guidance.drain(..).collect()
+    }
+
+    /// True when guidance is waiting. Does not consume it: an idle mission
+    /// peeks until it has something to act on, then leaves it for the turn.
+    #[must_use]
+    pub fn has_guidance(&self) -> bool {
+        !self.lock().guidance.is_empty()
     }
 
     /// Blocks while the mission is paused. `false` means it was aborted.
@@ -618,7 +633,10 @@ impl Inner {
                     self.state.denials += 1;
                 }
             }
-            MissionEvent::Proposal { .. } => self.state.steps += 1,
+            MissionEvent::Proposal { .. } => {
+                self.state.steps += 1;
+                self.state.idle = false;
+            }
             MissionEvent::Guard { verdict, .. } => {
                 if verdict == "deny" {
                     self.state.denials += 1;
@@ -665,13 +683,18 @@ impl Inner {
                 if self.state.chat.len() > CHAT_HISTORY {
                     self.state.chat.remove(0);
                 }
+                if from != AGENT {
+                    self.state.idle = false;
+                }
             }
+            MissionEvent::Idle { .. } => self.state.idle = true,
             MissionEvent::Stopped {
                 reason,
                 steps,
                 denials,
                 ..
             } => {
+                self.state.idle = false;
                 self.state.stopped = Some(reason.clone());
                 self.state.steps = *steps;
                 self.state.denials = *denials;
@@ -682,7 +705,9 @@ impl Inner {
             | MissionEvent::TargetError { .. }
             | MissionEvent::Executed { .. }
             | MissionEvent::Sanitized { .. }
-            | MissionEvent::Error { .. } => {}
+            | MissionEvent::Error { .. } => {
+                self.state.idle = false;
+            }
         }
     }
 }

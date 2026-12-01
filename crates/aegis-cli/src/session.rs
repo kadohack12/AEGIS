@@ -130,6 +130,9 @@ pub struct SessionConfig {
     pub llm_extraction: bool,
     /// Public key that must verify `<ROE>.sig`, if one is given.
     pub pubkey: Option<PathBuf>,
+    /// A front end that keeps talking after a prose answer (`chat`, `ui`).
+    /// One-shot runs (`mission run`) end the session instead.
+    pub interactive: bool,
 }
 
 impl Default for SessionConfig {
@@ -148,6 +151,7 @@ impl Default for SessionConfig {
             proxy_listen: "127.0.0.1:0".to_owned(),
             llm_extraction: false,
             pubkey: None,
+            interactive: false,
         }
     }
 }
@@ -206,6 +210,7 @@ pub struct Session {
     sandbox: Arc<dyn Sandbox>,
     max_steps: usize,
     approval_timeout: Duration,
+    interactive: bool,
 }
 
 impl Session {
@@ -333,6 +338,7 @@ impl Session {
             sandbox,
             max_steps: config.max_steps,
             approval_timeout: Duration::from_secs(config.approval_timeout),
+            interactive: config.interactive,
         })
     }
 
@@ -360,7 +366,8 @@ impl Session {
 
         let shell = self.sandbox.describe() != "none (worker_shell disabled)";
         let planner = Planner::new(Arc::clone(&self.client))
-            .conversational(self.target.clone(), aegis_agent::tools::specs(shell));
+            .conversational(self.target.clone(), aegis_agent::tools::specs(shell))
+            .interactive(self.interactive);
 
         let mut mission = Mission::new(
             MissionConfig {
@@ -368,6 +375,7 @@ impl Session {
                 target: self.target.clone(),
                 scope_summary: self.scope_summary.clone(),
                 max_steps: self.max_steps,
+                interactive: self.interactive,
             },
             planner,
             Arc::new(runner),
@@ -413,6 +421,7 @@ impl Session {
         &self,
         outcome: &aegis_agent::mission::MissionOutcome,
     ) -> Result<(String, String)> {
+        self.settle_audit();
         let meta = ReportMeta {
             engagement: outcome.engagement.clone(),
             target: outcome.target.clone(),
@@ -429,6 +438,18 @@ impl Session {
         let markdown = render_markdown(&meta, &outcome.findings);
         let json = render_json(&meta, &outcome.findings).context("rendering the JSON report")?;
         Ok((markdown, json))
+    }
+
+    /// Lets the proxy finish the record of the last answer before the report is
+    /// built from the trail. The handler writes it after the client got its
+    /// bytes, so a mission that stops on the spot can otherwise close the
+    /// process first and lose that entry.
+    fn settle_audit(&self) {
+        if !self.proxy.drain(Duration::from_secs(2)) {
+            eprintln!(
+                "warning: a proxy handler is still running; the last audit entry may be missing"
+            );
+        }
     }
 
     fn roe_path_hint(&self) -> String {

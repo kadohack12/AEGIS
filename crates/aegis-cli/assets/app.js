@@ -8,9 +8,9 @@ const $ = (id) => document.getElementById(id);
 const state = {
   pending: null,
   finished: false,
+  idle: false,
   guardRows: 0,
   denied: 0,
-  chat: [],
 };
 
 /* ---------- helpers ---------- */
@@ -83,7 +83,10 @@ const handlers = {
   },
 
   proposal(event) {
+    state.idle = false;
     $("chip-role").textContent = `role: ${event.role}`;
+    $("chip-state").textContent = "live";
+    $("chip-state").className = "chip live";
     push({
       kind: "thought",
       meta: `${event.role} · ${clock()}`,
@@ -109,6 +112,12 @@ const handlers = {
   thinking(event) {
     // A spinner line, replaced by the next event: the operator must see that
     // the model is being asked something instead of a silent console.
+    state.idle = false;
+    $("chip-state").textContent = "agent thinking…";
+    $("chip-state").className = "chip warn";
+    // The banner only exists for a live request: a stale one would read as
+    // "tier 2 approval required" while the agent is merely waiting on Ollama.
+    if (!state.pending) $("hitl").hidden = true;
     let line = $("thinking");
     if (!line) {
       line = el("div", "divider thinking", "");
@@ -116,7 +125,17 @@ const handlers = {
       $("chat").appendChild(line);
       $("chat").scrollTop = $("chat").scrollHeight;
     }
-    line.textContent = `thinking (${event.label})…`;
+    line.textContent = `Agent thinking… (${event.label})`;
+  },
+
+  idle(event) {
+    // End of turn, not end of session: the operator can answer.
+    state.idle = true;
+    clearThinking();
+    if (!state.pending) $("hitl").hidden = true;
+    $("chip-state").textContent = "waiting for you";
+    $("chip-state").className = "chip warn";
+    divider(`idle — ${event.message}`);
   },
 
   tool_call(event) {
@@ -214,7 +233,9 @@ const handlers = {
 
   stopped(event) {
     state.finished = true;
+    state.idle = false;
     state.pending = null;
+    clearThinking();
     $("hitl").hidden = true;
     $("chip-state").textContent = `stopped: ${event.reason}`;
     $("chip-state").className = "chip";
@@ -300,8 +321,15 @@ function addGuardRow(line) {
   $("stat-issued").textContent = state.guardRows;
 }
 
+// The snapshot is the whole truth at the moment it is sent: a reconnected
+// stream, or a button that refreshes the session, repaints instead of stacking
+// a second copy of the transcript on top of the first.
 function applySnapshot(snapshot) {
   if (!snapshot) return;
+  clearThinking();
+  $("chat").replaceChildren();
+  $("findings").replaceChildren();
+
   if (snapshot.engagement) {
     $("engagement").textContent = `${snapshot.engagement} · ${snapshot.scope || ""}`;
   }
@@ -313,11 +341,16 @@ function applySnapshot(snapshot) {
   } else if (snapshot.paused) {
     $("chip-state").textContent = "paused";
     $("chip-state").className = "chip warn";
+  } else if (snapshot.idle) {
+    state.idle = true;
+    $("chip-state").textContent = "waiting for you";
+    $("chip-state").className = "chip warn";
   }
   $("stat-hosts").textContent = snapshot.hosts || 0;
   $("stat-services").textContent = snapshot.services || 0;
   $("stat-endpoints").textContent = snapshot.endpoints || 0;
   renderTree(snapshot.assets || []);
+  $("stat-findings").textContent = 0;
   for (const finding of snapshot.findings || []) addFinding(finding);
   for (const line of snapshot.chat || []) {
     push({ kind: line.from === "operator" ? "operator" : "agent", meta: line.from, text: line.text });

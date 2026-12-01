@@ -41,6 +41,8 @@ use crate::session::{Session, SessionConfig};
 const INDEX: &str = include_str!("../assets/index.html");
 const STYLESHEET: &str = include_str!("../assets/app.css");
 const SCRIPT: &str = include_str!("../assets/app.js");
+/// The shield, at 64 px: the console tab is recognisable next to a dozen others.
+const FAVICON: &[u8] = include_bytes!("../assets/favicon.png");
 
 /// Name of the session cookie.
 const COOKIE: &str = "aegis_ui";
@@ -218,6 +220,7 @@ pub fn run(args: &UiArgs) -> anyhow::Result<std::process::ExitCode> {
         proxy_listen: args.proxy_listen.clone(),
         llm_extraction: args.llm_extraction,
         pubkey: args.pubkey.clone(),
+        interactive: true,
     };
 
     let session = Arc::new(Session::start(&config, Some(tap))?);
@@ -344,6 +347,7 @@ fn routes(app: Arc<App>) -> Router {
         .route("/", get(index))
         .route("/app.css", get(stylesheet))
         .route("/app.js", get(script))
+        .route("/favicon.ico", get(favicon))
         .route("/auth", get(auth_cookie))
         .route("/api/session", get(api_session))
         .route("/api/chat", post(api_chat))
@@ -421,6 +425,10 @@ async fn stylesheet() -> Response {
         STYLESHEET,
     )
         .into_response()
+}
+
+async fn favicon() -> Response {
+    ([(header::CONTENT_TYPE, "image/png")], FAVICON).into_response()
 }
 
 async fn script() -> Response {

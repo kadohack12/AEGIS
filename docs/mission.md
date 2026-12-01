@@ -7,8 +7,23 @@ wrong, the code is the bug.
 ## Order of operations
 
 The agent is conversational: it is given a target, a scope summary, a set of
-tools and the history of what it already did. It answers either with prose (the
-run is over) or with tool calls. A tool call is a *request*, never an execution.
+tools and the history of what it already did. It answers either with prose or
+with tool calls. A tool call is a *request*, never an execution.
+
+A prose answer means "nothing more to try right now". In a one-shot run
+(`aegis mission run`) that ends the mission; in an interactive front end
+(`aegis mission chat`, `aegis lab`, `aegis hunt`) it ends the *turn*: the
+mission publishes `idle`, keeps its history, and waits for the operator.
+
+Local models are not reliable about the `tool_calls` field: Qwen and Llama
+routinely paste the call into the prose, as a bare JSON object or inside a
+`<tool_call>` block. `llm::inline` rescues those calls — the object is removed
+from the text and the turn is treated as a tool turn — so a call is never lost
+just because the provider did not encode it.
+
+The exchange itself is also evidence: once an `http_request` gets a status line,
+the host, the port and the endpoint are recorded in the graph even if the body
+is a JSON API the heuristic extractor cannot read.
 
 ```text
 model ──tool call──▶ guard ──decision──▶ human ──approval──▶ sandbox ──argv──▶ worker
@@ -66,7 +81,8 @@ The mission stops on the first of:
 - the loop detector, when the same tool call repeats too often;
 - the operator answering `abort`;
 - the model answering with prose and no tool call — that is the agent saying it
-  is done;
+  is done, and it ends the mission in `mission run`; an interactive session goes
+  `idle` instead and resumes on the operator's next line;
 - the model erroring twice in a row (a bad key, an unreachable endpoint).
 
 Every stop is named in the report (`stopped: max_steps`, `loop_broken`,

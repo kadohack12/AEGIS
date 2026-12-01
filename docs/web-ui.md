@@ -28,7 +28,12 @@ worker result is printed as it happens, interleaved with what you type:
   operator: focus on the login form
   agent: guidance noted, it applies at the next step: focus on the login form
   agent: tool result worker_shell → HTTP/1.1 200 OK, 1 204 bytes, 0.08s
+  agent: idle — nothing more to try unseen; answer with a line, a /command or /abort
 ```
+
+An `idle` line means the turn is over, not the session: the history, the graph
+and the guard stay as they are, and your next line resumes the same
+conversation. `/abort` ends it.
 
 A tool call is shown before it is judged, and its result — or the reason it was
 refused — is shown after. A refusal is not an error: the model receives it as
@@ -53,6 +58,8 @@ Slash commands are answered from the state the event hub already holds, so they
 work even while the mission thread is blocked on an approval.
 
 ## Web console
+
+<img src="assets/console.png" alt="The AEGIS console: planner transcript, target graph with endpoints, verified findings with replayable curl, and the guard's audit table." width="900">
 
 ```bash
 # No RoE file: `lab` synthesises one for a target on your own network.
@@ -87,7 +94,9 @@ port 8788 is busy, using 127.0.0.1:8789 instead
 The page has four zones, all fed by one `text/event-stream` connection:
 
 - **Planner** — the live transcript: what the agent is thinking (a single
-  animated line, replaced at the next event), the tool calls it requests with
+  animated line, replaced at the next event — the state chip reads `agent
+  thinking…`, then `waiting for you` at the end of a turn), the tool calls it
+  requests with
   their rationale, the guard's decision with its reasons, the tool's result or
   refusal, sanitizer notes, target errors, HITL events and the chat. Text from
   the operator is right-aligned and labelled; everything the agent does is
@@ -98,7 +107,8 @@ The page has four zones, all fed by one `text/event-stream` connection:
   out and the mission carries on without the action.
 - **Target and findings** — hosts, services and endpoints seen so far, and every
   finding with its severity, replayable `curl` and evidence hash. Report links
-  appear when the mission ends.
+  appear when the operator ends the session, after the proxy has landed the
+  record of the last answer.
 - **Guard and audit** — the proxy's own record, newest first: sequence, time,
   verdict, tier, request, reason, status and the first bytes of the chain hash,
   plus the breaker state and the rate budget.

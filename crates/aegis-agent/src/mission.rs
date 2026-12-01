@@ -143,6 +143,9 @@ pub struct MissionConfig {
     /// Human-readable perimeter, shown to the planner.
     pub scope_summary: String,
     pub max_steps: usize,
+    /// A prose answer ends the turn, not the session: the mission waits for
+    /// the operator and resumes with the whole history when they speak.
+    pub interactive: bool,
 }
 
 impl MissionConfig {
@@ -153,6 +156,7 @@ impl MissionConfig {
             target: target.into(),
             scope_summary: String::new(),
             max_steps: 12,
+            interactive: false,
         }
     }
 }
@@ -411,7 +415,15 @@ impl Mission {
                         from: "agent".to_owned(),
                         text,
                     });
-                    return StopSummary::Finished;
+                    if !self.config.interactive {
+                        return StopSummary::Finished;
+                    }
+                    if !self.wait_for_operator() {
+                        return StopSummary::Aborted;
+                    }
+                    // The operator asked for another look at the same asset: that
+                    // repetition is not a degenerate loop, same as a handoff.
+                    self.planner.reset_loop_detector();
                 }
                 Turn::Stop(StopReason::LoopBroken { repeats }) => {
                     return StopSummary::LoopBroken { repeats };
@@ -420,6 +432,28 @@ impl Mission {
                     return StopSummary::InvalidProposals { attempts };
                 }
             }
+        }
+    }
+
+    /// Blocks until the operator says something worth acting on.
+    ///
+    /// The mission is idle here, not finished: the guard, the history and the
+    /// graph are untouched, and `false` only comes back on an abort.
+    fn wait_for_operator(&mut self) -> bool {
+        self.control.publish(MissionEvent::Idle {
+            message: "turn finished — send a message to continue".to_owned(),
+        });
+        loop {
+            for command in self.control.drain() {
+                self.apply(command);
+            }
+            if !self.control.wait_until_running() || self.control.is_aborted() {
+                return false;
+            }
+            if self.control.has_guidance() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(40));
         }
     }
 
@@ -554,6 +588,11 @@ impl Mission {
             duration_ms: 0,
         });
 
+        // What the exchange itself proved, whatever the body turned out to be:
+        // without it a target that answers a JSON API or an empty 204 leaves the
+        // graph at zero service while the agent is clearly talking to it.
+        self.graph
+            .merge(&crate::sanitizer::request_facts(action, &output));
         let observation = self.sanitizer.sanitize(&output);
         self.graph.merge(&observation);
         self.control.publish(MissionEvent::Sanitized {
@@ -1019,6 +1058,16 @@ impl Mission {
             description: describe_finding(action, anomaly, observation),
             evidence: bundle.clone(),
         };
+        // The bootstrap request and the model's own first call land on the same
+        // URL often enough: the same anomaly proven by the same bytes is one
+        // finding, not two rows the operator has to read twice.
+        if self
+            .findings
+            .iter()
+            .any(|known| known.same_evidence(&finding))
+        {
+            return;
+        }
         match finding.to_record(&self.config.engagement) {
             Ok(record) => {
                 if let Err(error) = self.memory.save_finding(&record) {
@@ -1187,6 +1236,7 @@ mod tests {
             target: "http://acme.test".to_owned(),
             scope_summary: "domain acme.test, port 80, method GET".to_owned(),
             max_steps,
+            interactive: false,
         };
         let planner = Planner::new(Arc::new(MockLlmClient::from_script(script)));
         let executor = Arc::new(ScriptedExecutor::new(responses));
@@ -1205,6 +1255,115 @@ mod tests {
 
     fn allow_all() -> Arc<dyn Gate> {
         Arc::new(FnGate(Box::new(|_| GateDecision::allow(1))))
+    }
+
+    fn wait_until(mut predicate: impl FnMut() -> bool, message: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !predicate() {
+            assert!(std::time::Instant::now() < deadline, "{message}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn an_interactive_session_resumes_after_a_prose_turn() {
+        let replies = vec![
+            MockReply::text("The index page answers 200 with nginx. Nothing else to try."),
+            MockReply::tools([ToolCall::new(
+                "call-1",
+                "http_request",
+                r#"{"target":"http://acme.test/admin","method":"GET","rationale":"follow the link"}"#,
+            )]),
+            MockReply::text("The admin page is a login form. I stop here."),
+        ];
+        let client = Arc::new(MockLlmClient::from_script(replies));
+        let planner = Planner::new(Arc::clone(&client) as Arc<dyn crate::llm::LlmClient>)
+            .conversational("http://acme.test", crate::tools::specs(false))
+            .interactive(true);
+        let executor = Arc::new(ScriptedExecutor::new(vec![Ok(page(
+            "HTTP/1.1 200 OK\r\n\r\n<form action=\"/session\"></form>",
+        ))]));
+        let config = MissionConfig {
+            engagement: "eng".to_owned(),
+            target: "http://acme.test".to_owned(),
+            scope_summary: "domain acme.test".to_owned(),
+            max_steps: 4,
+            interactive: true,
+        };
+        let (control, operator) = Control::new();
+        let mut mission = Mission::new(
+            config,
+            planner,
+            executor,
+            Sanitizer::deterministic(),
+            Arc::new(InMemoryStore::new()),
+            allow_all(),
+            Arc::new(ScriptedApprover::new([])),
+        )
+        .with_control(Arc::clone(&control));
+
+        let running = Arc::clone(&control);
+        let runner = std::thread::spawn(move || mission.run());
+
+        // The first prose answer ends the turn, not the session.
+        wait_until(|| running.state().idle, "the mission never went idle");
+        operator.say("look at /admin next");
+
+        wait_until(
+            || running.state().steps >= 1,
+            "the resumed turn never proposed anything",
+        );
+        wait_until(
+            || running.state().idle && client.requests().len() >= 3,
+            "the session did not go idle a second time",
+        );
+        assert!(
+            running.state().stopped.is_none(),
+            "the session ended on its own"
+        );
+        running.abort();
+
+        let outcome = runner.join().expect("join");
+        assert_eq!(outcome.stop, StopSummary::Aborted);
+
+        let requests = client.requests();
+        assert_eq!(requests.len(), 3);
+        // The second turn kept the conversation and the operator's line.
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("look at /admin")));
+        assert!(requests[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("The index page answers 200")));
+    }
+
+    #[test]
+    fn a_one_shot_mission_still_ends_on_a_prose_answer() {
+        let client = Arc::new(MockLlmClient::from_script([MockReply::text(
+            "Nothing else to try.",
+        )]));
+        let planner = Planner::new(client as Arc<dyn crate::llm::LlmClient>)
+            .conversational("http://acme.test", crate::tools::specs(false));
+        let config = MissionConfig {
+            engagement: "eng".to_owned(),
+            target: "http://acme.test".to_owned(),
+            scope_summary: "domain acme.test".to_owned(),
+            max_steps: 4,
+            interactive: false,
+        };
+        let mut mission = Mission::new(
+            config,
+            planner,
+            Arc::new(ScriptedExecutor::new(Vec::new())),
+            Sanitizer::deterministic(),
+            Arc::new(InMemoryStore::new()),
+            allow_all(),
+            Arc::new(ScriptedApprover::new([])),
+        );
+
+        assert_eq!(mission.run().stop, StopSummary::Finished);
     }
 
     #[test]
@@ -1236,6 +1395,29 @@ mod tests {
         assert_eq!(executor.calls().len(), 2);
         assert_eq!(memory.actions().len(), 2);
         assert!(memory.graph("eng").is_some());
+    }
+
+    #[test]
+    fn the_same_proof_twice_is_one_finding() {
+        // The realistic shape: the bootstrap request and the model's first call
+        // both hit `/`, the target answers the same bytes, and the console
+        // listed the same evidence twice.
+        let listing = page(
+            "HTTP/1.1 200 OK\r\nServer: nginx/1.24\r\n\r\n<title>Index of /files</title>\
+             <a href=\"/files\">files</a>",
+        );
+        let (mut mission, memory, _executor) = mission(
+            vec![proposal("http://acme.test/"), proposal("http://acme.test/")],
+            vec![Ok(listing.clone()), Ok(listing)],
+            allow_all(),
+            Arc::new(ScriptedApprover::new([])),
+            2,
+        );
+
+        let outcome = mission.run();
+        assert_eq!(outcome.steps, 2);
+        assert_eq!(outcome.findings.len(), 1);
+        assert_eq!(memory.findings().len(), 1);
     }
 
     #[test]
@@ -1408,6 +1590,7 @@ mod tests {
             target: "http://acme.test".to_owned(),
             scope_summary: "domain acme.test".to_owned(),
             max_steps,
+            interactive: false,
         };
         let mission = Mission::new(
             config,
