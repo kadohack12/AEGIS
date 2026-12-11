@@ -4,8 +4,13 @@
 
 | Version | Supported |
 | --- | --- |
-| `0.2.x` | yes |
-| `< 0.2` | no |
+| `0.5.x` | yes |
+| `< 0.5` | no |
+
+Prebuilt binaries published on the release page target Linux (`x86_64`) only.
+macOS builds stay in the release workflow but are skipped while the hosted
+macOS runners are unavailable; build from source with a stable toolchain if you
+need another platform. Running from source is always the way to test a fix.
 
 ## Reporting a vulnerability
 

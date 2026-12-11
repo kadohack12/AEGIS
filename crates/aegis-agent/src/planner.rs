@@ -419,6 +419,15 @@ pub struct Planner {
 /// assistant/tool pairs so a provider never sees an orphan tool result.
 const MAX_HISTORY: usize = 48;
 
+/// Ceiling on the characters of that conversation.
+///
+/// One tool result carries a defanged excerpt of at most 4000 characters, so
+/// counting messages alone let 48 of them fill a context a local 7B model
+/// cannot hold — an 85 KB HTML page is cut to 4000 characters, not to nothing.
+/// The budget keeps the prompt in the same range whatever the target sends:
+/// roughly 4k tokens, which fits an 8k window next to the system prompt.
+const MAX_HISTORY_CHARS: usize = 16_000;
+
 impl std::fmt::Debug for Planner {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Planner")
@@ -594,16 +603,42 @@ impl Planner {
     /// Drops the oldest exchange while keeping calls and their results paired.
     fn trim_history(&mut self) {
         while self.messages.len() > MAX_HISTORY && self.messages.len() > 2 {
-            // Never start the history with a tool result.
-            self.messages.remove(1);
-            while self
-                .messages
-                .get(1)
-                .is_some_and(|message| message.role == crate::llm::Role::Tool)
-            {
-                self.messages.remove(1);
-            }
+            self.drop_oldest_exchange();
         }
+        // Size matters as much as count: a few 4000-character tool results fit
+        // the count but not the context of a small local model.
+        while self.messages.len() > 2 && self.history_chars() > MAX_HISTORY_CHARS {
+            self.drop_oldest_exchange();
+        }
+    }
+
+    /// Removes the message after the system prompt, then any tool result left
+    /// orphaned by that removal.
+    fn drop_oldest_exchange(&mut self) {
+        // Never start the history with a tool result.
+        self.messages.remove(1);
+        while self
+            .messages
+            .get(1)
+            .is_some_and(|message| message.role == crate::llm::Role::Tool)
+        {
+            self.messages.remove(1);
+        }
+    }
+
+    /// Characters held by the conversation, script and arguments included.
+    fn history_chars(&self) -> usize {
+        self.messages
+            .iter()
+            .map(|message| {
+                message.content.chars().count()
+                    + message
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.name.chars().count() + call.arguments.chars().count())
+                        .sum::<usize>()
+            })
+            .sum()
     }
 
     pub fn next(&mut self, context: &PlannerContext) -> Result<Step, PlannerError> {
@@ -712,6 +747,40 @@ mod tests {
     fn conversational(client: Arc<MockLlmClient>) -> Planner {
         Planner::new(client as Arc<dyn crate::llm::LlmClient>)
             .conversational("http://192.168.100.1", crate::tools::specs(false))
+    }
+
+    #[test]
+    fn a_long_conversation_stays_within_the_context_of_a_small_model() {
+        use crate::llm::ChatMessage;
+        // 40 turns of 4000-character excerpts — what 40 large pages become
+        // once defanged — would fill a local model's window several times over.
+        let excerpt = "A".repeat(4_000);
+        let client = Arc::new(MockLlmClient::from_script([MockReply::text("ok")]));
+        let mut planner = conversational(client);
+        planner.messages.push(ChatMessage::system("system prompt"));
+        for turn in 0..40 {
+            planner
+                .messages
+                .push(ChatMessage::assistant("reading the page"));
+            planner
+                .messages
+                .push(ChatMessage::tool(format!("call-{turn}"), excerpt.clone()));
+        }
+        assert!(planner.history_chars() > MAX_HISTORY_CHARS);
+
+        planner.trim_history();
+
+        assert!(
+            planner.history_chars() <= MAX_HISTORY_CHARS,
+            "history holds {} characters",
+            planner.history_chars()
+        );
+        assert!(planner.history_len() <= MAX_HISTORY);
+        assert_ne!(
+            planner.messages[1].role,
+            crate::llm::Role::Tool,
+            "the history never starts with an orphan tool result"
+        );
     }
 
     #[test]

@@ -71,7 +71,7 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
                 Ok((outcome, (markdown, json))) => {
                     println!();
                     println!("mission   : {}", outcome.engagement);
-                    println!("stopped   : {}", outcome.stop.as_str());
+                    println!("stopped   : {}", outcome.stop.reason());
                     println!("actions   : {}", outcome.steps);
                     println!("refusals  : {}", outcome.denials);
                     println!("findings  : {}", outcome.findings.len());
