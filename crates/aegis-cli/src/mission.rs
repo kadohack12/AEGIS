@@ -65,7 +65,7 @@ pub fn run(args: &MissionArgs) -> Result<ExitCode> {
     let (markdown_path, json_path) = session.write_reports(&outcome, &args.out)?;
 
     println!("mission   : {}", outcome.engagement);
-    println!("stopped   : {}", outcome.stop.as_str());
+    println!("stopped   : {}", outcome.stop.reason());
     println!("actions   : {}", outcome.steps);
     println!("refusals  : {}", outcome.denials);
     println!("findings  : {}", outcome.findings.len());

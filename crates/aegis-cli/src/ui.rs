@@ -317,7 +317,7 @@ fn spawn_mission(app: Arc<App>) {
             Ok((outcome, reports)) => {
                 eprintln!(
                     "mission stopped: {} — {} action(s), {} refusal(s), {} finding(s)",
-                    outcome.stop.as_str(),
+                    outcome.stop.reason(),
                     outcome.steps,
                     outcome.denials,
                     outcome.findings.len()

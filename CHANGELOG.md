@@ -54,6 +54,16 @@ untouched.
   call hit the same URL, and the two identical observations became two findings
   with the same evidence hash. Same asset, same anomaly, same bytes is one
   finding.
+- `model_error` said nothing. A mission that stopped because the model timed out,
+  returned a 404 for an unknown model or refused the API key showed the same
+  seven letters in the console, the chat and the web transcript. The stop now
+  carries the provider's own words (`model_error: model unavailable: provider
+  returned 404: …`) while `as_str()` keeps the machine-readable slug.
+- An 85 KB page could not flood the prompt, but a long session could: the
+  conversation kept 48 messages and a tool result carries a 4000-character
+  excerpt, so forty pages filled a context a 7B model cannot hold. The history
+  now also respects a 16 000-character budget, dropping the oldest exchanges in
+  call/result pairs.
 
 ### Changed
 
@@ -62,6 +72,15 @@ untouched.
   target that produced no archive, and fails only when nothing was built. A
   cancelled macOS job (exhausted runner quota) used to skip the upload of the
   Linux archive that had built and passed its smoke test.
+
+### Security
+
+- `serde_json` 1.0.157, `serde` 1.0.230 and `sha2` 0.11.3. The lock carried
+  `serde_json` 1.0.154, which RUSTSEC-2026-0649, -0650 and -0659 flag, and four
+  yanked crates (`serde`, `serde_core`, `serde_derive` 1.0.229 and `sha2`
+  0.11.2) that turned `cargo deny` red on `main`. `pin-project-lite` jumped to
+  0.2.19, the only version of the line still on the registry. No version
+  requirement changed: the manifests already allowed every fix.
 
 ## [0.5.0] - 2026-12-01
 
